@@ -1,0 +1,33 @@
+name: Zbuduj program
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Instalacja bibliotek
+        run: pip install -r requirements.txt
+
+      - name: Budowanie EXE
+        run: pyinstaller --onefile --windowed --name Przegladarka_Zdjec --icon ikona.ico przegladarka.py
+
+      - name: Publikacja do pobrania
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.run_number }}
+          name: Przeglądarka zdjęć – wersja ${{ github.run_number }}
+          body: Pobierz plik Przegladarka_Zdjec.exe i uruchom dwuklikiem.
+          files: dist/Przegladarka_Zdjec.exe
