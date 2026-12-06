@@ -21,13 +21,25 @@ jobs:
       - name: Instalacja bibliotek
         run: pip install -r requirements.txt
 
-      - name: Budowanie EXE
-        run: pyinstaller --onefile --windowed --name Przegladarka_Zdjec --icon ikona.ico przegladarka.py
+      - name: Budowanie programu
+        run: pyinstaller --noconfirm --onedir --windowed --name Przegladarka_Zdjec --icon ikona.ico przegladarka.py
+
+      - name: Budowanie instalatora
+        run: |
+          choco install innosetup -y --no-progress
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DWersja=3.${{ github.run_number }}" setup.iss
+
+      - name: Wersja bez instalacji
+        run: Compress-Archive -Path dist\Przegladarka_Zdjec -DestinationPath Przegladarka_Zdjec_bez_instalacji.zip
 
       - name: Publikacja do pobrania
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ github.run_number }}
-          name: Przeglądarka zdjęć – wersja ${{ github.run_number }}
-          body: Pobierz plik Przegladarka_Zdjec.exe i uruchom dwuklikiem.
-          files: dist/Przegladarka_Zdjec.exe
+          name: Przeglądarka zdjęć – wersja 3.${{ github.run_number }}
+          body: |
+            Przegladarka_Zdjec_Instalator.exe – instalacja z menu Start i skrótem na pulpicie (polecane).
+            Przegladarka_Zdjec_bez_instalacji.zip – rozpakuj i uruchom Przegladarka_Zdjec.exe.
+          files: |
+            Output/Przegladarka_Zdjec_Instalator.exe
+            Przegladarka_Zdjec_bez_instalacji.zip
