@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.3"
+VERSION = "4.4"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -1980,8 +1980,10 @@ class ExportDialog(QDialog):
         for wdg in (self.mode, self.ratio, self.fmt, self.sharp):
             wdg.currentIndexChanged.connect(self.ui_changed)
         self.q.valueChanged.connect(self.ui_changed)
-        self.wbox.editingFinished.connect(self.ui_changed)
-        self.hbox.editingFinished.connect(self.ui_changed)
+        self.size_timer = QTimer(self, singleShot=True, interval=250)  # ramka zmienia się w trakcie pisania
+        self.size_timer.timeout.connect(self.ui_changed)
+        self.wbox.textChanged.connect(lambda _: self.size_timer.start())
+        self.hbox.textChanged.connect(lambda _: self.size_timer.start())
         self.b_go.setText(f"Eksportuj ({len(self.photos)})")
         names = [p["name"] for p in self.profiles]
         last = win.st.export_profile
@@ -2100,6 +2102,7 @@ class ExportDialog(QDialog):
         if self._loading_ui:
             return
         p = self.prof()
+        old_size = (p.get("w"), p.get("h"), p.get("ratio"), p.get("mode"))
         try:
             w = int(self.wbox.text() or 0)
             h = int(self.hbox.text() or 0)
@@ -2125,8 +2128,10 @@ class ExportDialog(QDialog):
         self.win.st.save()
         self.plist.item(self.plist.currentRow()).setText(
             p["name"] + (" ✎" if p["name"] in self.win.st.profile_overrides or p.get("custom") else ""))
-        for k in [k for k in self.crops if k[1] == p["name"]]:
-            self.crops.pop(k)  # proporcje mogły się zmienić
+        if old_size != (p.get("w"), p.get("h"), p.get("ratio"), p.get("mode")):
+            # kadr zostaje w tym samym miejscu, zmienia się tylko jego kształt (pion/poziom jak wpisano)
+            for k in [k for k in self.crops if k[1] == p["name"]]:
+                self.crops[k][3] = False
         self.update_ui()
         self.apply_crop()
 
@@ -2637,7 +2642,7 @@ EDIT_DEFAULTS = {"exposure": 0.0, "contrast": 0, "highlights": 0, "shadows": 0, 
                  "sharpen": 0, "noise": 0, "vignette": 0, "straighten": 0.0, "rotate": 0, "flip": False,
                  "bw": False, "lut": "", "lut_strength": 100,
                  "grad_ev": 0.0, "grad_pos": 40, "grad_soft": 30, "grad_angle": 0, "grad_temp": 0, "grad_sat": 0,
-                 "areas": []}
+                 "areas": [], "crop": None}
 HSL_COLORS = [("red", "Czerwony", 0, "#e5484d"), ("orange", "Pomarańczowy", 30, "#f08c2e"),
               ("yellow", "Żółty", 58, "#e9c62f"), ("green", "Zielony", 115, "#3fae5a"),
               ("aqua", "Turkusowy", 180, "#2fb5b5"), ("blue", "Niebieski", 222, "#3b78e7"),
@@ -2946,6 +2951,14 @@ def apply_edits(a, p, full_res_side=None):
     # --- zamazane obszary (twarze, tablice…)
     for ar in P.get("areas") or []:
         a = blur_area(a, ar)
+    # --- kadr (na końcu, względem obrazu po obrocie)
+    c = P.get("crop")
+    if c:
+        H, W = a.shape[:2]
+        x0, y0 = int(round(max(0, c[0]) * W)), int(round(max(0, c[1]) * H))
+        x1, y1 = int(round(min(1, c[0] + c[2]) * W)), int(round(min(1, c[1] + c[3]) * H))
+        if x1 - x0 >= 8 and y1 - y0 >= 8:
+            a = np.ascontiguousarray(a[y0:y1, x0:x1])
     return a
 
 
@@ -3148,10 +3161,51 @@ class PreviewLabel(QLabel):
         super().__init__(alignment=Qt.AlignCenter)
         self.ed = editor
         self.draw_mode = False
+        self.crop_mode = False
         self._start = None
         self._cur = None
+        self._cdrag = None
+        self._ccorner = None
         self.grad_until = 0
         self.setMouseTracking(True)
+
+    # ----- kadrowanie
+    def crop(self):
+        return list(self.ed.params.get("crop") or [0.0, 0.0, 1.0, 1.0])
+
+    def crop_px(self):
+        r = self.img_rect()
+        if not r:
+            return None
+        c = self.crop()
+        return r[0] + c[0] * r[2], r[1] + c[1] * r[3], c[2] * r[2], c[3] * r[3]
+
+    def ccorner_at(self, pos):
+        b = self.crop_px()
+        if not b:
+            return None
+        x, y, w, h = b
+        for i, (cx, cy) in enumerate(((x, y), (x + w, y), (x, y + h), (x + w, y + h))):
+            if abs(pos.x() - cx) < 12 and abs(pos.y() - cy) < 12:
+                return i
+        return None
+
+    def set_crop(self, c):
+        x, y, w, h = c
+        w, h = min(max(w, 0.02), 1.0), min(max(h, 0.02), 1.0)
+        x, y = min(max(x, 0.0), 1 - w), min(max(y, 0.0), 1 - h)
+        full = w > 0.999 and h > 0.999
+        self.ed.params["crop"] = None if full else [round(x, 5), round(y, 5), round(w, 5), round(h, 5)]
+        self.ed.crop_moved()
+        self.update()
+
+    def norm_aspect(self):
+        """Proporcje kadru w jednostkach 0..1 (szer./wys.) albo None = dowolne."""
+        r = self.ed.crop_ratio()
+        if not r:
+            return None
+        fw, fh = self.ed.full_dims()
+        return r * fh / fw
 
     def img_rect(self):
         pm = self.pixmap()
@@ -3173,6 +3227,18 @@ class PreviewLabel(QLabel):
         return None
 
     def mousePressEvent(self, e):
+        if self.crop_mode:
+            n = self.to_norm(e.position())
+            if n is None:
+                return
+            self._ccorner = self.ccorner_at(e.position())
+            c = self.crop()
+            inside = c[0] <= n[0] <= c[0] + c[2] and c[1] <= n[1] <= c[1] + c[3]
+            if self._ccorner is None and not inside:  # nowa ramka od tego punktu
+                self._ccorner = 3
+                self.set_crop([n[0], n[1], 0.02, 0.02])
+            self._cdrag = n
+            return
         if not self.draw_mode:
             return super().mousePressEvent(e)
         n = self.to_norm(e.position())
@@ -3187,6 +3253,38 @@ class PreviewLabel(QLabel):
         self._start = self._cur = n
 
     def mouseMoveEvent(self, e):
+        if self.crop_mode:
+            n = self.to_norm(e.position())
+            if self._cdrag is None:
+                cc = self.ccorner_at(e.position())
+                self.setCursor(Qt.SizeFDiagCursor if cc in (0, 3) else Qt.SizeBDiagCursor if cc in (1, 2)
+                               else Qt.OpenHandCursor)
+                return
+            if n is None:
+                return
+            x, y, w, h = self.crop()
+            if self._ccorner is None:  # przesuwanie
+                dx, dy = n[0] - self._cdrag[0], n[1] - self._cdrag[1]
+                self._cdrag = n
+                self.set_crop([x + dx, y + dy, w, h])
+                return
+            ax = x + w if self._ccorner in (0, 2) else x
+            ay = y + h if self._ccorner in (0, 1) else y
+            nw, nh = max(abs(n[0] - ax), 0.02), max(abs(n[1] - ay), 0.02)
+            a = self.norm_aspect()
+            if a:
+                if nw / nh > a:
+                    nw = nh * a
+                else:
+                    nh = nw / a
+                if nw > 1:
+                    nw, nh = 1.0, 1.0 / a
+                if nh > 1:
+                    nh, nw = 1.0, a
+            nx = ax - nw if self._ccorner in (0, 2) else ax
+            ny = ay - nh if self._ccorner in (0, 1) else ay
+            self.set_crop([nx, ny, nw, nh])
+            return
         if self.draw_mode:
             n = self.to_norm(e.position())
             self.setCursor(Qt.PointingHandCursor if (n and self.area_at(n) is not None and self._start is None)
@@ -3198,6 +3296,11 @@ class PreviewLabel(QLabel):
             self.setCursor(Qt.ArrowCursor)
 
     def mouseReleaseEvent(self, e):
+        if self.crop_mode:
+            self._cdrag = None
+            self._ccorner = None
+            self.ed.changed()
+            return
         if self._start is not None and self._cur is not None:
             (x0, y0), (x1, y1) = self._start, self._cur
             if abs(x1 - x0) > 0.01 and abs(y1 - y0) > 0.01:
@@ -3217,6 +3320,32 @@ class PreviewLabel(QLabel):
         pt = QPainter(self)
         pt.setRenderHint(QPainter.Antialiasing)
         pen = pt.pen()
+        if self.crop_mode:
+            x, y, w, h = self.crop_px()
+            from PySide6.QtGui import QRegion
+            outer = QRegion(round(rx), round(ry), round(rw), round(rh))
+            inner = QRegion(round(x), round(y), round(w), round(h))
+            pt.setClipRegion(outer.subtracted(inner))
+            pt.fillRect(self.rect(), QColor(0, 0, 0, 150))  # przyciemnienie poza kadrem, bez szczelin
+            pt.setClipping(False)
+            pen.setColor(QColor("#ffffff"))
+            pen.setWidth(2)
+            pt.setPen(pen)
+            pt.drawRect(int(x), int(y), int(w), int(h))
+            pt.setBrush(QColor("#ffffff"))
+            for cx, cy in ((x, y), (x + w, y), (x, y + h), (x + w, y + h)):
+                pt.drawRect(int(cx) - 5, int(cy) - 5, 10, 10)
+            pt.setBrush(Qt.NoBrush)
+            pen.setWidth(1)
+            pen.setColor(QColor(255, 255, 255, 90))
+            pt.setPen(pen)
+            for k in (1, 2):
+                pt.drawLine(int(x + w * k / 3), int(y), int(x + w * k / 3), int(y + h))
+                pt.drawLine(int(x), int(y + h * k / 3), int(x + w), int(y + h * k / 3))
+            fw, fh = self.ed.full_dims()
+            c = self.crop()
+            pt.setPen(QColor("#ffffff"))
+            pt.drawText(int(x) + 6, int(y + h) - 8, f"{round(c[2] * fw)} × {round(c[3] * fh)} px")
         if self.draw_mode:
             for ar in self.ed.params.get("areas", []):
                 pen.setColor(QColor("#ffd54a"))
@@ -3255,6 +3384,11 @@ class PreviewLabel(QLabel):
                 y1 = ry + P["grad_pos"] / 100.0 * rh + (rw / 2) * tn + dy
                 pt.drawLine(int(rx), int(y0), int(rx + rw), int(y1))
         pt.end()
+
+
+CROP_RATIOS = [("Dowolne proporcje", None), ("Jak oryginał", "orig"), ("Wg wpisanych wymiarów", "px"),
+               ("1:1 (kwadrat)", 1.0), ("3:2", 1.5), ("2:3", 2 / 3), ("4:3", 4 / 3), ("3:4", 0.75),
+               ("16:9", 16 / 9), ("9:16", 9 / 16), ("4:5", 0.8), ("5:4", 1.25)]
 
 
 # ---------------------------------------------------------------- okno edytora
@@ -3320,6 +3454,34 @@ class EditorDialog(QDialog):
             quick.addWidget(b)
         quick.addWidget(self.c_bw)
         pl.addLayout(quick)
+        # --- kadrowanie
+        kr = QHBoxLayout()
+        self.b_crop = QPushButton("✂ Kadruj")
+        self.b_crop.setCheckable(True)
+        self.crop_ratio_box = QComboBox()
+        self.crop_ratio_box.addItems([n for n, _ in CROP_RATIOS])
+        self.b_crop_rot = QPushButton("⟳")
+        self.b_crop_rot.setToolTip("Zamień pion / poziom")
+        self.b_crop_rot.setFixedWidth(30)
+        self.b_crop_x = QPushButton("Usuń")
+        self.b_crop_x.setToolTip("Usuń kadr (całe zdjęcie)")
+        kr.addWidget(self.b_crop)
+        kr.addWidget(self.crop_ratio_box, 1)
+        kr.addWidget(self.b_crop_rot)
+        kr.addWidget(self.b_crop_x)
+        pl.addLayout(kr)
+        kr2 = QHBoxLayout()
+        self.crop_w = QLineEdit()
+        self.crop_h = QLineEdit()
+        for b in (self.crop_w, self.crop_h):
+            b.setFixedWidth(70)
+        kr2.addWidget(QLabel("Wymiary kadru:"))
+        kr2.addWidget(self.crop_w)
+        kr2.addWidget(QLabel("×"))
+        kr2.addWidget(self.crop_h)
+        kr2.addWidget(QLabel("px"))
+        kr2.addStretch(1)
+        pl.addLayout(kr2)
         st = QHBoxLayout()
         self.style_box = QComboBox()
         self.style_box.setMinimumWidth(170)
@@ -3452,7 +3614,8 @@ class EditorDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidget(panel)
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(390)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(440)
         lay.addWidget(scroll)
 
         self.timer = QTimer(self, singleShot=True, interval=0)
@@ -3467,6 +3630,15 @@ class EditorDialog(QDialog):
         self.rendered.connect(self.on_rendered)
         self.base_ready.connect(self.on_base)
         self.c_clip.toggled.connect(lambda _: self.render(fast=False))
+        self.b_crop.toggled.connect(self.toggle_crop)
+        self.crop_ratio_box.activated.connect(self.crop_ratio_changed)
+        self.b_crop_rot.clicked.connect(self.crop_swap)
+        self.b_crop_x.clicked.connect(lambda: self.change(crop=None))
+        self.crop_timer = QTimer(self, singleShot=True, interval=250)
+        self.crop_timer.timeout.connect(self.crop_typed)
+        self.crop_w.textEdited.connect(lambda _: self.crop_timer.start())
+        self.crop_h.textEdited.connect(lambda _: self.crop_timer.start())
+        QShortcut(QKeySequence("C"), self, activated=self.b_crop.toggle)
         QShortcut(QKeySequence("J"), self, activated=self.c_clip.toggle)
         self.b_draw.toggled.connect(self.toggle_draw)
         self.b_faces.clicked.connect(self.find_faces)
@@ -3587,6 +3759,7 @@ class EditorDialog(QDialog):
                                "Włącz „Zaznacz obszar” i przeciągnij myszą po zdjęciu. "
                                "Klik w zaznaczony obszar usuwa go.")
         self.b_clear_areas.setEnabled(bool(n))
+        self.crop_moved()
 
     def show_val(self, k):
         sl, val, scale = self.sliders[k]
@@ -3614,11 +3787,18 @@ class EditorDialog(QDialog):
             else:
                 areas.append({**a, "x": a["y"], "y": 1 - (a["x"] + a["w"]), "w": a["h"], "h": a["w"]})
         step = -deg if self.params.get("flip") else deg  # przy odbiciu kierunek obrotu się odwraca
-        self.change(rotate=(self.params.get("rotate", 0) + step) % 360, areas=areas)
+        c = self.params.get("crop")
+        if c:
+            x, y, w, h = c
+            c = [1 - (y + h), x, h, w] if deg > 0 else [y, 1 - (x + w), h, w]
+        self.change(rotate=(self.params.get("rotate", 0) + step) % 360, areas=areas, crop=c)
 
     def mirror(self):
         areas = [{**a, "x": 1 - (a["x"] + a["w"])} for a in self.params.get("areas", [])]
-        self.change(flip=not self.params.get("flip", False), areas=areas)
+        c = self.params.get("crop")
+        if c:
+            c = [1 - (c[0] + c[2]), c[1], c[2], c[3]]
+        self.change(flip=not self.params.get("flip", False), areas=areas, crop=c)
 
     def pick_color(self, key):
         self.hsl_cur = key
@@ -3651,23 +3831,119 @@ class EditorDialog(QDialog):
     def area_mode(self):
         return "blur" if self.mode_box.currentIndex() == 0 else "pix"
 
+    # ----- kadrowanie
+    def full_dims(self):
+        """Wymiary zdjęcia w pełnej rozdzielczości po obrocie (do wyświetlania px)."""
+        if self.base is None:
+            return 3000, 2000
+        h, w = self.base.shape[:2]
+        if int(self.params.get("rotate", 0)) % 180:
+            h, w = w, h
+        k = (self.full_side or max(h, w)) / max(h, w)
+        return w * k, h * k
+
+    def crop_ratio(self):
+        v = CROP_RATIOS[self.crop_ratio_box.currentIndex()][1]
+        if v == "orig":
+            fw, fh = self.full_dims()
+            return fw / fh
+        if v == "px":
+            try:
+                return int(self.crop_w.text()) / int(self.crop_h.text())
+            except Exception:
+                return None
+        return v
+
+    def toggle_crop(self, on):
+        if on and self.b_draw.isChecked():
+            self.b_draw.setChecked(False)
+        self.view.crop_mode = on
+        self.view.setCursor(Qt.OpenHandCursor if on else Qt.ArrowCursor)
+        self.status.setText("Przeciągnij ramkę, ciągnij za rogi albo wpisz wymiary. Klawisz C – koniec."
+                            if on else "")
+        self.render(fast=False)
+
+    def crop_moved(self):
+        fw, fh = self.full_dims()
+        c = self.params.get("crop") or [0, 0, 1, 1]
+        for box, v in ((self.crop_w, c[2] * fw), (self.crop_h, c[3] * fh)):
+            if not box.hasFocus():
+                box.blockSignals(True)
+                box.setText(str(round(v)))
+                box.blockSignals(False)
+        self.b_crop_x.setEnabled(bool(self.params.get("crop")))
+
+    def crop_typed(self):
+        """Wpisane wymiary w pikselach – ramka zmienia się od razu, środek zostaje na miejscu."""
+        try:
+            wpx, hpx = int(self.crop_w.text()), int(self.crop_h.text())
+        except ValueError:
+            return
+        if wpx < 8 or hpx < 8:
+            return
+        fw, fh = self.full_dims()
+        x, y, w, h = self.view.crop()
+        cx, cy = x + w / 2, y + h / 2
+        nw, nh = min(wpx / fw, 1.0), min(hpx / fh, 1.0)
+        if not self.b_crop.isChecked():
+            self.b_crop.setChecked(True)
+        self.view.set_crop([cx - nw / 2, cy - nh / 2, nw, nh])
+        self.changed()
+
+    def crop_ratio_changed(self, _):
+        a = self.view.norm_aspect()
+        if a is None:
+            return
+        x, y, w, h = self.view.crop()
+        cx, cy = x + w / 2, y + h / 2
+        if w / h > a:
+            w = h * a
+        else:
+            h = w / a
+        if not self.b_crop.isChecked():
+            self.b_crop.setChecked(True)
+        self.view.set_crop([cx - w / 2, cy - h / 2, w, h])
+        self.changed()
+
+    def crop_swap(self):
+        x, y, w, h = self.view.crop()
+        fw, fh = self.full_dims()
+        cx, cy = x + w / 2, y + h / 2
+        nw, nh = h * fh / fw, w * fw / fh  # ta sama wielkość w pikselach, obrócona
+        if nw > 1 or nh > 1:
+            k = 1 / max(nw, nh)
+            nw, nh = nw * k, nh * k
+        i = self.crop_ratio_box.currentIndex()
+        v = CROP_RATIOS[i][1]
+        if isinstance(v, float) and v != 1.0:  # np. 3:2 -> 2:3
+            for j, (_n, vv) in enumerate(CROP_RATIOS):
+                if isinstance(vv, float) and abs(vv - 1 / v) < 0.01:
+                    self.crop_ratio_box.setCurrentIndex(j)
+        if not self.b_crop.isChecked():
+            self.b_crop.setChecked(True)
+        self.view.set_crop([cx - nw / 2, cy - nh / 2, nw, nh])
+        self.changed()
+
     def toggle_draw(self, on):
+        if on and self.b_crop.isChecked():
+            self.b_crop.setChecked(False)
         self.view.draw_mode = on
         self.view.setCursor(Qt.CrossCursor if on else Qt.ArrowCursor)
-        self.view.update()
+        self.render(fast=False)
 
     def find_faces(self):
         if cv2 is None or not hasattr(cv2, "FaceDetectorYN"):
             QMessageBox.information(self, APP_NAME, "Wykrywanie twarzy nie jest dostępne w tej wersji.")
             return
-        if self.last_a is None:
+        if self.base is None:
             return
         model = ensure_face_model(self)
         if not model:
             return
         try:
             QApplication.setOverrideCursor(Qt.WaitCursor)
-            faces = detect_faces(model, self.last_a)
+            full_img = apply_edits(self.base, {**self.params, "crop": None, "areas": []}, self.full_side)
+            faces = detect_faces(model, full_img)
         except Exception as e:
             faces = []
             QMessageBox.warning(self, APP_NAME, f"Błąd wykrywania twarzy:\n{e}")
@@ -3842,6 +4118,8 @@ class EditorDialog(QDialog):
             self.small = cv2.resize(self.base, (int(w * f), int(h * f)), interpolation=cv2.INTER_AREA) \
                 if (cv2 is not None and f < 1) else self.base
         g, params, full = self.gen, dict(self.params), self.full_side
+        if self.view.crop_mode or self.view.draw_mode:  # pokazujemy całość, żeby widzieć ramkę / obszary
+            params.pop("crop", None)
         base = self.small if fast else self.base
         before = self.showing_before
         clip = self.c_clip.isChecked()
@@ -5012,6 +5290,8 @@ class MainWindow(QMainWindow):
             "• Porównanie: zaznacz 2–4 zdjęcia i naciśnij C (albo prawy klik → Porównaj).\n"
             "• Odrzucone (X) przeniesiesz do folderu „_Do usunięcia” w menu Więcej ▾ – program niczego nie kasuje.\n"
             "• W edytorze: osobne kolory, filtr połówkowy, zamazywanie (też automatyczne twarze), J – przepalenia.\n"
+            "• W edytorze ✂ Kadruj (klawisz C): ramka z uchwytami, proporcje albo dokładne wymiary w px.\n"
+            "  Kadr jest zapamiętany i widoczny w podglądzie, na miniaturze i przy eksporcie.\n"
             "• „ℹ Informacje” (w podglądzie klawisz I) – aparat, obiektyw, ISO, przysłona, czas, film: długość itd.\n"
             "• Prawy klik na zaznaczonych zdjęciach → „Kopiuj do folderu”.\n"
             "• RAW-y z parą JPG są schowane za JPG (oznaczone „RAW”) – w podglądzie przycisk „Pokaż RAW”.\n"
