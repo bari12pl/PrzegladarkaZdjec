@@ -1,5 +1,5 @@
 ﻿#ifndef Wersja
-  #define Wersja "3.0"
+  #define Wersja "4.0"
 #endif
 
 [Setup]
@@ -42,3 +42,4 @@ Name: "{autodesktop}\Przeglądarka zdjęć"; Filename: "{app}\Przegladarka_Zdjec
 
 [Run]
 Filename: "{app}\Przegladarka_Zdjec.exe"; Description: "Uruchom Przeglądarkę zdjęć"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Przegladarka_Zdjec.exe"; Flags: nowait; Check: WizardSilent

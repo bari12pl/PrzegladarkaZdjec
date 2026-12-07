@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "3.0"
+VERSION = "4.0"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -95,6 +95,12 @@ class Settings:
         self.custom_profiles = d.get("profile_wlasne", [])
         self.profile_overrides = d.get("profile_zmiany", {})
         self.show_info = d.get("panel_informacji", False)
+        self.ratings = d.get("oceny", {})
+        self.edits = d.get("edycje", {})
+        self.styles = d.get("style", {})
+        self.light = d.get("jasny_wyglad", False)
+        self.auto_update = d.get("sprawdzaj_aktualizacje", True)
+        self.last_update_check = d.get("ostatnie_sprawdzenie", "")
 
     def save(self):
         save_json(CFG_FILE, {"foldery": self.roots, "urzadzenia": self.devices,
@@ -104,7 +110,10 @@ class Settings:
                              "rozmiar_miniatur": self.thumb, "pokaz_slajdow_sek": self.slide_sec,
                              "eksport_folder": self.export_dir, "eksport_profil": self.export_profile,
                              "profile_wlasne": self.custom_profiles,
-                             "profile_zmiany": self.profile_overrides, "panel_informacji": self.show_info})
+                             "profile_zmiany": self.profile_overrides, "panel_informacji": self.show_info,
+                             "oceny": self.ratings, "edycje": self.edits, "style": self.styles,
+                             "jasny_wyglad": self.light, "sprawdzaj_aktualizacje": self.auto_update,
+                             "ostatnie_sprawdzenie": self.last_update_check})
 
 
 # ---------------------------------------------------------------- dane o zdjęciu
@@ -351,10 +360,10 @@ def open_any(path, kind, max_side):
     return im
 
 
-def thumb_file(path):
+def thumb_file(path, eh=""):
     try:
         st = os.stat(path)
-        key = f"{path}|{st.st_size}|{int(st.st_mtime)}"
+        key = f"{path}|{st.st_size}|{int(st.st_mtime)}|{eh}"
     except OSError:
         key = path
     return THUMB_DIR / (hashlib.md5(key.encode("utf-8")).hexdigest() + ".jpg")
@@ -385,11 +394,12 @@ def draw_badges(img, video=False, raw=False):
     return img
 
 
-def make_thumb(p):
-    tf = thumb_file(p.path)
+def make_thumb(p, params=None):
+    eh = edit_hash(params) if params else ""
+    tf = thumb_file(p.path, eh)
     img = QImage(str(tf)) if tf.exists() else QImage()
     if img.isNull():
-        im = open_any(p.path, p.kind, THUMB * 2)
+        im = edited_image(p, params, THUMB * 2) if eh else open_any(p.path, p.kind, THUMB * 2)
         im = im.convert("RGB")
         im.thumbnail((THUMB, THUMB))
         THUMB_DIR.mkdir(parents=True, exist_ok=True)
@@ -404,13 +414,13 @@ class ThumbSignals(QObject):
 
 
 class ThumbJob(QRunnable):
-    def __init__(self, p, signals):
+    def __init__(self, p, signals, params=None):
         super().__init__()
-        self.p, self.signals = p, signals
+        self.p, self.signals, self.params = p, signals, params
 
     def run(self):
         try:
-            img = make_thumb(self.p)
+            img = make_thumb(self.p, self.params)
         except Exception:
             img = placeholder("▶ FILM" if self.p.kind == "video" else "RAW" if self.p.kind == "raw" else "?",
                               color="#1f4e79" if self.p.kind == "video" else "#3a3f47")
@@ -446,16 +456,18 @@ class PhotoModel(QAbstractListModel):
             return None
         p = self.items[idx.row()]
         if role == Qt.DisplayRole:
-            star = "★ " if p.path in self.win.st.favorites else ""
+            star = "♥ " if p.path in self.win.st.favorites else ""
+            r = stars_text(self.win.st.ratings.get(p.path, 0))
+            ed = "✎ " if p.path in self.win.st.edits else ""
             t = p.taken[11:16] if p.taken and len(p.taken) >= 16 else ""
-            return f"{star}{t}  {p.name}" if t else f"{star}{p.name}"
+            return f"{r}{star}{ed}{t}  {p.name}" if t else f"{r}{star}{ed}{p.name}"
         if role == Qt.DecorationRole:
             ic = self.cache.get(p.path)
             if ic is not None:
                 return ic
             if p.path not in self.pending:
                 self.pending.add(p.path)
-                self.pool.start(ThumbJob(p, self.sig))
+                self.pool.start(ThumbJob(p, self.sig, self.win.st.edits.get(p.path)))
             return self.ph
         if role == Qt.ToolTipRole:
             return tooltip(p, self.win.st.devices)
@@ -463,7 +475,14 @@ class PhotoModel(QAbstractListModel):
 
     def on_ready(self, path, img):
         self.pending.discard(path)
-        self.cache[path] = QIcon(QPixmap.fromImage(img))
+        # każda miniatura na tym samym tle 4:3, żeby podpisy były zawsze w tym samym miejscu
+        canvas = QPixmap(THUMB, int(THUMB * 0.75))
+        canvas.fill(Qt.transparent)
+        src = QPixmap.fromImage(img).scaled(canvas.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        pt = QPainter(canvas)
+        pt.drawPixmap((canvas.width() - src.width()) // 2, (canvas.height() - src.height()) // 2, src)
+        pt.end()
+        self.cache[path] = QIcon(canvas)
         self.order.append(path)
         if len(self.order) > 3000:
             self.cache.pop(self.order.pop(0), None)
@@ -563,7 +582,7 @@ class Viewer(QDialog):
         bar.setContentsMargins(10, 8, 10, 4)
         self.b_prev = QPushButton("◀")
         self.b_next = QPushButton("▶")
-        self.b_fav = QPushButton("☆ Ulubione")
+        self.b_fav = QPushButton("♡ Ulubione")
         self.b_show = QPushButton("Pokaz slajdów")
         self.b_show.setCheckable(True)
         self.b_zoom = QPushButton("Powiększ 100%")
@@ -572,6 +591,7 @@ class Viewer(QDialog):
         self.b_info = QPushButton("ℹ")
         self.b_info.setCheckable(True)
         self.b_info.setToolTip("Informacje o zdjęciu (klawisz I)")
+        self.b_edit = QPushButton("✎ Edytuj")
         self.b_exp = QPushButton("⇪ Eksport / kadr")
         b_dir = QPushButton("Folder")
         b_open = QPushButton("Otwórz w programie")
@@ -579,7 +599,7 @@ class Viewer(QDialog):
         for b in (self.b_prev, self.b_next, self.b_fav, self.b_show, self.b_zoom, self.b_raw):
             bar.addWidget(b)
         bar.addStretch(1)
-        for b in (self.b_info, self.b_exp, b_dir, b_open, b_close):
+        for b in (self.b_info, self.b_edit, self.b_exp, b_dir, b_open, b_close):
             bar.addWidget(b)
         lay.addLayout(bar)
 
@@ -641,6 +661,7 @@ class Viewer(QDialog):
         self.b_raw.clicked.connect(self.show_raw_pair)
         self.area.clicked.connect(lambda: self.b_zoom.toggle())
         self.b_exp.clicked.connect(lambda: self.win.export([self.cur()]))
+        self.b_edit.clicked.connect(self.edit)
         self.b_info.setChecked(self.win.st.show_info)
         self.ipanel.setVisible(self.win.st.show_info)
         self.b_info.toggled.connect(self.toggle_info)
@@ -678,6 +699,14 @@ class Viewer(QDialog):
             self.b_show.toggle()
         elif k == Qt.Key_I:
             self.b_info.toggle()
+        elif k == Qt.Key_E and self.cur().kind != "video":
+            self.edit()
+        elif Qt.Key_0 <= k <= Qt.Key_5:
+            self.win.set_rating([self.cur()], k - Qt.Key_0)
+            self.update_info()
+        elif k == Qt.Key_X:
+            self.win.set_rating([self.cur()], -1)
+            self.update_info()
         elif k in (Qt.Key_Z, Qt.Key_Plus, Qt.Key_Equal):
             self.b_zoom.toggle()
         elif k == Qt.Key_Escape:
@@ -715,6 +744,19 @@ class Viewer(QDialog):
         self.win.toggle_fav([self.cur()])
         self.update_info()
 
+    def edit(self):
+        if self.cur().kind == "video":
+            return
+        ed = [q for q in self.items if q.kind != "video"]
+        i = ed.index(self.cur()) if self.cur() in ed else 0
+        dlg = EditorDialog(self.win, ed, i)
+        dlg.exec()
+        if dlg.photos:
+            cur = dlg.cur()
+            if cur in self.items:
+                self.row = self.items.index(cur)
+        self.load()
+
     def toggle_info(self, on):
         self.win.st.show_info = on
         self.win.st.save()
@@ -749,9 +791,13 @@ class Viewer(QDialog):
     def update_info(self):
         p = self.cur()
         fav = p.path in self.win.st.favorites
-        self.b_fav.setText("★ Ulubione" if fav else "☆ Ulubione")
+        self.b_fav.setText("♥ Ulubione" if fav else "♡ Ulubione")
         self.b_raw.setVisible(p.kind == "img" and p.has_raw)
         self.b_exp.setVisible(p.kind != "video")
+        self.b_edit.setVisible(p.kind != "video")
+        r = self.win.st.ratings.get(p.path, 0)
+        if r:
+            self.info.setText(("✖ odrzucone   •   " if r == -1 else "★" * r + "   •   ") + self.info.text())
         if self.ipanel.isVisible():
             self.ipanel.show_photo(p)
         dev = p.device(self.win.st.devices)
@@ -790,9 +836,12 @@ class Viewer(QDialog):
         scr = self.screen().size() if self.screen() else QSize(1920, 1080)
         side = max(scr.width(), scr.height()) * 2
 
+        params = self.win.st.edits.get(p.path)
+
         def work():
             try:
-                q = pil_to_qimage(open_any(want, p.kind, side))
+                im = edited_image(p, params, side) if params else open_any(want, p.kind, side)
+                q = pil_to_qimage(im)
             except Exception:
                 q = placeholder("Nie można otworzyć", 600)
             det = photo_details(p)
@@ -932,6 +981,7 @@ def full_details(p):
             lens = str(sub.get(0xA434) or "").strip("\x00 ")
             if lens:
                 rows.append(("Obiektyw", lens))
+            fuji_extra = fuji_rows(ex) if "fuji" in make.lower() else []
             f = sub.get(0x829D)
             if f:
                 rows.append(("Przysłona", f"f/{float(f):.1f}".replace(".0", "")))
@@ -973,6 +1023,11 @@ def full_details(p):
                     rows.append(("GPS", f"{lat:.5f}, {lon:.5f}"))
                 except Exception:
                     pass
+        if ex is not None and fuji_extra:
+            rows.append(("", ""))
+            rows.append(("<b>Ustawienia Fuji</b>", ""))
+            rows.extend(fuji_extra)
+            rows.append(("", ""))
     if p.place:
         rows.append(("Miejsce", p.place))
     rows.append(("Wielkość pliku", human_size(size)))
@@ -983,6 +1038,9 @@ def full_details(p):
 def details_html(rows):
     out = ["<table cellspacing='0' cellpadding='3'>"]
     for k, v in rows:
+        if k.startswith("<b>"):
+            out.append(f"<tr><td colspan='2' style='color:#e6e9ed;padding-top:4px'>{k}</td></tr>")
+            continue
         v = str(v).replace("&", "&amp;").replace("<", "&lt;")
         out.append(f"<tr><td style='color:#8a95a1;padding-right:10px;white-space:nowrap'>{k}</td>"
                    f"<td style='color:#e6e9ed'>{v}</td></tr>")
@@ -1374,7 +1432,7 @@ class ExportDialog(QDialog):
 
         # --- ustawienia profilu
         box = QWidget()
-        box.setStyleSheet("QWidget#ust{background:#f1f3f5;border-radius:6px;}")
+        box.setStyleSheet("QWidget#ust{background:rgba(128,128,128,40);border-radius:6px;}")
         box.setObjectName("ust")
         g = QVBoxLayout(box)
         g.setContentsMargins(10, 6, 10, 6)
@@ -1666,7 +1724,8 @@ class ExportDialog(QDialog):
 
             def work():
                 try:
-                    im = open_any(p.path, p.kind, 1400)
+                    prm = self.win.st.edits.get(p.path)
+                    im = edited_image(p, prm, 1400) if prm else open_any(p.path, p.kind, 1400)
                     q = pil_to_qimage(im)
                 except Exception:
                     q = placeholder("Nie można otworzyć", 600)
@@ -1775,7 +1834,16 @@ class ExportDialog(QDialog):
             open_file(str(dest))
 
     def export_one(self, i, p, prof, dest):
-        im = open_full(p)
+        params = self.win.st.edits.get(p.path)
+        if params:
+            if p.kind == "raw" and rawpy is not None:
+                a = raw_base(p.path, half=False)
+            else:
+                a = pil_to_float(open_full(p))
+            im = float_to_pil(apply_edits(a, params))
+            del a
+        else:
+            im = open_full(p)
         W, H = im.size
         pv = self.previews.get(i)
         if p.kind == "raw" and pv is not None:  # podgląd RAW mógł mieć inne proporcje niż pełny obraz
@@ -1844,6 +1912,1021 @@ class ExportDialog(QDialog):
         else:
             im.save(out, "TIFF", compression="tiff_lzw", **kw)
         return out.stat().st_size
+
+
+# ---------------------------------------------------------------- wersja i aktualizacje
+GITHUB_REPO = "bari12pl/PrzegladarkaZdjec"
+
+
+def app_version():
+    """Wersja zapisana podczas budowania na GitHubie (np. 4.12), w trybie testowym '4.0'."""
+    for base in (getattr(sys, "_MEIPASS", None), os.path.dirname(os.path.abspath(sys.argv[0])),
+                 os.path.dirname(os.path.abspath(__file__))):
+        if base:
+            f = os.path.join(base, "wersja.txt")
+            if os.path.exists(f):
+                try:
+                    return open(f, encoding="utf-8").read().strip() or VERSION
+                except Exception:
+                    pass
+    return VERSION
+
+
+def build_number(v):
+    try:
+        return int(str(v).lstrip("v").split(".")[-1])
+    except Exception:
+        return 0
+
+
+class UpdateChecker(QObject):
+    found = Signal(dict)
+    none = Signal(str)
+
+    def check(self, manual=False):
+        def work():
+            import urllib.request
+            try:
+                req = urllib.request.Request(f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                                             headers={"User-Agent": "PrzegladarkaZdjec",
+                                                      "Accept": "application/vnd.github+json"})
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    data = json.loads(r.read().decode("utf-8"))
+                remote = build_number(data.get("tag_name", ""))
+                local = build_number(app_version())
+                asset = next((a for a in data.get("assets", []) if a.get("name", "").endswith("Instalator.exe")), None)
+                if asset and remote > local > 0:
+                    self.found.emit({"name": data.get("name", ""), "body": data.get("body", ""),
+                                     "url": asset["browser_download_url"], "size": asset.get("size", 0)})
+                elif manual:
+                    self.none.emit("Masz najnowszą wersję." if local else
+                                   "Ta kopia programu nie ma numeru wersji (uruchomiona bez instalatora).")
+            except Exception as e:
+                if manual:
+                    msg = str(e)
+                    if "404" in msg:
+                        msg = ("Nie widać wydań na GitHubie. Repozytorium musi być publiczne "
+                               "(Settings → Change visibility → Public).")
+                    self.none.emit("Nie udało się sprawdzić aktualizacji:\n" + msg)
+        threading.Thread(target=work, daemon=True).start()
+
+
+def download_and_install(parent, info):
+    import urllib.request, tempfile
+    dest = os.path.join(tempfile.gettempdir(), "Przegladarka_Zdjec_Instalator.exe")
+    dlg = QProgressDialog("Pobieranie nowej wersji…", "Anuluj", 0, 100, parent)
+    dlg.setWindowModality(Qt.WindowModal)
+    dlg.setMinimumDuration(0)
+    try:
+        req = urllib.request.Request(info["url"], headers={"User-Agent": "PrzegladarkaZdjec"})
+        with urllib.request.urlopen(req, timeout=30) as r, open(dest, "wb") as f:
+            total = int(r.headers.get("Content-Length") or info.get("size") or 0)
+            got = 0
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+                got += len(chunk)
+                if total:
+                    dlg.setValue(int(got * 100 / total))
+                QApplication.processEvents()
+                if dlg.wasCanceled():
+                    return
+    except Exception as e:
+        dlg.close()
+        QMessageBox.warning(parent, APP_NAME, f"Nie udało się pobrać aktualizacji:\n{e}")
+        return
+    dlg.close()
+    try:
+        subprocess.Popen([dest, "/SILENT", "/CLOSEAPPLICATIONS", "/NORESTART"], close_fds=True)
+    except Exception as e:
+        QMessageBox.warning(parent, APP_NAME, f"Nie udało się uruchomić instalatora:\n{e}")
+        return
+    QApplication.quit()
+
+
+# ---------------------------------------------------------------- oceny (gwiazdki)
+def stars_text(r):
+    if r == -1:
+        return "✖ "
+    return ("★" * r + " ") if r else ""
+
+
+# ---------------------------------------------------------------- ustawienia Fuji (MakerNote)
+FUJI_FILM = {0x0: "Provia / Standard", 0x100: "Studio Portrait", 0x110: "Studio Portrait Enhanced Saturation",
+             0x120: "Astia / Soft", 0x130: "Studio Portrait Increased Sharpness", 0x200: "Velvia / Vivid",
+             0x300: "Studio Portrait Ex", 0x400: "Velvia", 0x500: "Pro Neg. Std", 0x501: "Pro Neg. Hi",
+             0x600: "Classic Chrome", 0x700: "Eterna", 0x800: "Classic Negative", 0x900: "Eterna Bleach Bypass",
+             0xA00: "Nostalgic Neg.", 0xB00: "Reala Ace"}
+FUJI_MONO = {0x300: "Monochrome", 0x301: "Monochrome + filtr R", 0x302: "Monochrome + filtr Ye",
+             0x303: "Monochrome + filtr G", 0x310: "Sepia", 0x500: "Acros", 0x501: "Acros + filtr R",
+             0x502: "Acros + filtr Ye", 0x503: "Acros + filtr G"}
+
+
+def fuji_makernote(mn):
+    """Prosty odczyt MakerNote Fujifilm -> słownik tag: wartość."""
+    import struct
+    if not mn or not bytes(mn[:8]) == b"FUJIFILM":
+        return {}
+    mn = bytes(mn)
+    off = struct.unpack("<I", mn[8:12])[0]
+    n = struct.unpack("<H", mn[off:off + 2])[0]
+    out = {}
+    sizes = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 7: 1, 8: 2, 9: 4, 10: 8}
+    for i in range(n):
+        e = off + 2 + i * 12
+        if e + 12 > len(mn):
+            break
+        tag, typ, cnt = struct.unpack("<HHI", mn[e:e + 8])
+        size = sizes.get(typ, 1) * cnt
+        data = mn[e + 8:e + 12] if size <= 4 else mn[struct.unpack("<I", mn[e + 8:e + 12])[0]:][:size]
+        try:
+            if typ == 3:
+                v = struct.unpack("<%dH" % cnt, data[:2 * cnt])
+            elif typ == 8:
+                v = struct.unpack("<%dh" % cnt, data[:2 * cnt])
+            elif typ == 4:
+                v = struct.unpack("<%dI" % cnt, data[:4 * cnt])
+            elif typ == 9:
+                v = struct.unpack("<%di" % cnt, data[:4 * cnt])
+            elif typ in (5, 10):
+                fmt = "<%dI" % (2 * cnt) if typ == 5 else "<%di" % (2 * cnt)
+                a = struct.unpack(fmt, data[:8 * cnt])
+                v = tuple(a[k] / a[k + 1] if a[k + 1] else 0 for k in range(0, len(a), 2))
+            elif typ == 2:
+                v = data.split(b"\x00")[0].decode("latin-1", "ignore").strip()
+            else:
+                v = tuple(data)
+        except Exception:
+            continue
+        out[tag] = v[0] if isinstance(v, tuple) and len(v) == 1 else v
+    return out
+
+
+def tone_txt(v):
+    # Fuji zapisuje ton jako -64…+64 (ujemne = twardszy); pokazujemy jak w menu aparatu (+4…-2)
+    try:
+        v = int(v)
+    except Exception:
+        return None
+    x = -v / 16
+    return f"{x:+g}".replace("+0", "0")
+
+
+def fuji_rows(ex):
+    try:
+        mn = ex.get_ifd(0x8769).get(0x927C)
+        m = fuji_makernote(mn)
+    except Exception:
+        return []
+    if not m:
+        return []
+    rows = []
+    sat = m.get(0x1003)
+    film = None
+    if isinstance(sat, int) and sat in FUJI_MONO:
+        film = FUJI_MONO[sat]
+    elif 0x1401 in m:
+        film = FUJI_FILM.get(m[0x1401], f"kod {m[0x1401]:#x}")
+    if film:
+        rows.append(("Symulacja filmu", film))
+    dr = m.get(0x1403)
+    if dr:
+        auto = " (auto)" if m.get(0x1402) == 0 else ""
+        rows.append(("Zakres dynamiki", f"DR{dr}{auto}"))
+    h, s = tone_txt(m.get(0x1041)), tone_txt(m.get(0x1040))
+    if h is not None or s is not None:
+        rows.append(("Światła / cienie", f"{h or 0} / {s or 0}"))
+    gr, gs = m.get(0x1047), m.get(0x104C)
+    if gr is not None:
+        g = {0: "wył.", 32: "słabe", 64: "mocne"}.get(gr, str(gr))
+        if gr and gs:
+            g += ", " + {16: "małe", 32: "duże"}.get(gs, "")
+        rows.append(("Ziarno", g))
+    cc = m.get(0x1048)
+    if cc is not None:
+        rows.append(("Color Chrome", {0: "wył.", 32: "słaby", 64: "mocny"}.get(cc, str(cc))))
+    ccb = m.get(0x104E)
+    if ccb is not None:
+        rows.append(("Color Chrome FX Blue", {0: "wył.", 32: "słaby", 64: "mocny"}.get(ccb, str(ccb))))
+    wbft = m.get(0x100A)
+    if isinstance(wbft, tuple) and len(wbft) >= 2 and any(wbft[:2]):
+        rows.append(("Korekta balansu bieli", f"R {int(wbft[0]) // 20:+d}, B {int(wbft[1]) // 20:+d}"))
+    lo, hi = m.get(0x1404), m.get(0x1405)
+    if lo and hi:
+        a1, a2 = m.get(0x1406), m.get(0x1407)
+        zakres = f"{lo:g}" if lo == hi else f"{lo:g}–{hi:g}"
+        ap = ""
+        if a1:
+            ap = f" f/{a1:g}" if (not a2 or a1 == a2) else f" f/{a1:g}–{a2:g}"
+        rows.append(("Obiektyw (zakres)", f"{zakres} mm{ap}"))
+    st = m.get(0x1050)
+    if st is not None:
+        rows.append(("Migawka", {0: "mechaniczna", 1: "elektroniczna", 2: "elektroniczna (przednia kurtyna)"}
+                     .get(st, str(st))))
+    return rows
+
+
+# ---------------------------------------------------------------- edycja zdjęć (bez zmiany oryginału)
+import numpy as np
+
+EDIT_DEFAULTS = {"exposure": 0.0, "contrast": 0, "highlights": 0, "shadows": 0, "whites": 0, "blacks": 0,
+                 "temp": 0, "tint": 0, "vibrance": 0, "saturation": 0, "clarity": 0, "dehaze": 0,
+                 "sharpen": 0, "noise": 0, "vignette": 0, "straighten": 0.0, "rotate": 0, "flip": False,
+                 "bw": False, "lut": "", "lut_strength": 100}
+GEOM_KEYS = ("straighten", "rotate", "flip")
+
+# (klucz, etykieta, min, max, skala)  skala: wartość suwaka / skala = wartość parametru
+SLIDERS = [
+    ("Światło", [("exposure", "Ekspozycja (EV)", -300, 300, 100), ("contrast", "Kontrast", -100, 100, 1),
+                 ("highlights", "Światła", -100, 100, 1), ("shadows", "Cienie", -100, 100, 1),
+                 ("whites", "Biele", -100, 100, 1), ("blacks", "Czernie", -100, 100, 1)]),
+    ("Kolor", [("temp", "Temperatura", -100, 100, 1), ("tint", "Odcień", -100, 100, 1),
+               ("vibrance", "Jaskrawość", -100, 100, 1), ("saturation", "Nasycenie", -100, 100, 1)]),
+    ("Szczegóły", [("clarity", "Klarowność", -100, 100, 1), ("dehaze", "Usuwanie mgły", -100, 100, 1),
+                   ("sharpen", "Wyostrzanie", 0, 100, 1), ("noise", "Redukcja szumu", 0, 100, 1)]),
+    ("Geometria i efekty", [("straighten", "Prostowanie (°)", -150, 150, 10),
+                            ("vignette", "Winieta", -100, 100, 1)]),
+]
+
+BUILTIN_STYLES = {
+    "Żywe kolory": {"vibrance": 35, "saturation": 8, "contrast": 12, "clarity": 10},
+    "Góry – przejrzyste powietrze": {"dehaze": 30, "clarity": 20, "vibrance": 20, "highlights": -25, "shadows": 15},
+    "Ciepły zachód słońca": {"temp": 25, "tint": 5, "vibrance": 20, "highlights": -20, "contrast": 10},
+    "Chłodny, zimowy": {"temp": -20, "vibrance": 10, "whites": 10, "contrast": 8},
+    "Matowy film": {"blacks": 30, "contrast": -15, "saturation": -15, "temp": 6, "highlights": -15},
+    "Czarno-białe kontrastowe": {"bw": True, "contrast": 35, "clarity": 25, "blacks": -15, "whites": 10},
+    "Czarno-białe miękkie": {"bw": True, "contrast": -10, "shadows": 20, "highlights": -20},
+}
+
+
+def is_edited(params):
+    return bool(params) and any(params.get(k, v) != v for k, v in EDIT_DEFAULTS.items())
+
+
+def edit_hash(params):
+    if not is_edited(params):
+        return ""
+    return hashlib.md5(json.dumps(params, sort_keys=True).encode()).hexdigest()[:10]
+
+
+def pil_to_float(im):
+    im = im.convert("RGB")
+    return np.asarray(im, dtype=np.float32) / 255.0
+
+
+def float_to_pil(a):
+    return Image.fromarray((np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8))
+
+
+def raw_base(path, half=True):
+    """RAW wywołany do edycji (16 bit, bez automatycznego rozjaśniania)."""
+    with rawpy.imread(path) as r:
+        rgb = r.postprocess(half_size=half, use_camera_wb=True, output_bps=16)
+    return rgb.astype(np.float32) / 65535.0
+
+
+_LUT_CACHE = {}
+
+
+def load_cube(path):
+    if path in _LUT_CACHE:
+        return _LUT_CACHE[path]
+    size, data, dmin, dmax = 0, [], [0, 0, 0], [1, 1, 1]
+    with open(path, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            t = line.strip()
+            if not t or t.startswith("#"):
+                continue
+            u = t.upper()
+            if u.startswith("LUT_3D_SIZE"):
+                size = int(t.split()[1])
+            elif u.startswith("DOMAIN_MIN"):
+                dmin = [float(x) for x in t.split()[1:4]]
+            elif u.startswith("DOMAIN_MAX"):
+                dmax = [float(x) for x in t.split()[1:4]]
+            elif u[0].isalpha():
+                continue
+            else:
+                p = t.split()
+                if len(p) >= 3:
+                    data.append([float(p[0]), float(p[1]), float(p[2])])
+    if not size or len(data) < size ** 3:
+        raise ValueError("To nie jest plik LUT 3D (.cube)")
+    lut = np.array(data[:size ** 3], dtype=np.float32).reshape(size, size, size, 3)  # [b][g][r]
+    res = (lut, np.array(dmin, np.float32), np.array(dmax, np.float32))
+    _LUT_CACHE[path] = res
+    return res
+
+
+def apply_lut(a, path, strength):
+    lut, dmin, dmax = load_cube(path)
+    n = lut.shape[0]
+    x = np.clip((a - dmin) / (dmax - dmin), 0, 1) * (n - 1)
+    i0 = np.floor(x).astype(np.int32)
+    i1 = np.minimum(i0 + 1, n - 1)
+    f = x - i0
+    r0, g0, b0 = i0[..., 0], i0[..., 1], i0[..., 2]
+    r1, g1, b1 = i1[..., 0], i1[..., 1], i1[..., 2]
+    fr, fg, fb = f[..., 0:1], f[..., 1:2], f[..., 2:3]
+    c000 = lut[b0, g0, r0]; c001 = lut[b0, g0, r1]; c010 = lut[b0, g1, r0]; c011 = lut[b0, g1, r1]
+    c100 = lut[b1, g0, r0]; c101 = lut[b1, g0, r1]; c110 = lut[b1, g1, r0]; c111 = lut[b1, g1, r1]
+    c00 = c000 * (1 - fr) + c001 * fr
+    c01 = c010 * (1 - fr) + c011 * fr
+    c10 = c100 * (1 - fr) + c101 * fr
+    c11 = c110 * (1 - fr) + c111 * fr
+    c0 = c00 * (1 - fg) + c01 * fg
+    c1 = c10 * (1 - fg) + c11 * fg
+    out = c0 * (1 - fb) + c1 * fb
+    s = strength / 100.0
+    return a * (1 - s) + out * s if s < 1 else out
+
+
+def parse_xmp(path):
+    """Preset Lightrooma / Camera Raw (.xmp) -> nasze ustawienia (podstawowe suwaki)."""
+    txt = open(path, encoding="utf-8", errors="ignore").read()
+
+    def get(name):
+        m = re.search(r'crs:%s\s*=\s*"([^"]*)"' % name, txt) or \
+            re.search(r"<crs:%s>([^<]*)</crs:%s>" % (name, name), txt)
+        return m.group(1) if m else None
+
+    def num(name):
+        v = get(name)
+        try:
+            return float(v.replace("+", "")) if v is not None else None
+        except ValueError:
+            return None
+    out = {}
+    mp = [("Exposure2012", "exposure", 1), ("Contrast2012", "contrast", 1), ("Highlights2012", "highlights", 1),
+          ("Shadows2012", "shadows", 1), ("Whites2012", "whites", 1), ("Blacks2012", "blacks", 1),
+          ("Clarity2012", "clarity", 1), ("Dehaze", "dehaze", 1), ("Vibrance", "vibrance", 1),
+          ("Saturation", "saturation", 1), ("IncrementalTemperature", "temp", 1), ("IncrementalTint", "tint", 1),
+          ("PostCropVignetteAmount", "vignette", 1), ("Sharpness", "sharpen", 0.66),
+          ("LuminanceSmoothing", "noise", 1)]
+    for src, dst, k in mp:
+        v = num(src)
+        if v is not None:
+            out[dst] = round(v, 2) if dst == "exposure" else int(round(v * k))
+    if "temp" not in out:
+        t = num("Temperature")
+        if t:
+            out["temp"] = int(max(-100, min(100, (t - 5500) / 40)))
+        ti = num("Tint")
+        if ti is not None and "tint" not in out:
+            out["tint"] = int(max(-100, min(100, ti)))
+    if (get("ConvertToGrayscale") or "").lower() == "true":
+        out["bw"] = True
+    for k in list(out):
+        if k != "exposure":
+            lo = 0 if k in ("sharpen", "noise") else -100
+            out[k] = max(lo, min(100, out[k]))
+    out["exposure"] = max(-3.0, min(3.0, out.get("exposure", 0.0)))
+    if not out or all(v in (0, 0.0) for v in out.values()):
+        raise ValueError("W tym pliku nie ma ustawień, które program potrafi przenieść.")
+    return out
+
+
+def _smooth(e0, e1, x):
+    t = np.clip((x - e0) / (e1 - e0), 0, 1)
+    return t * t * (3 - 2 * t)
+
+
+def apply_edits(a, p, full_res_side=None):
+    """a: obraz float32 RGB 0..1 (H, W, 3). Zwraca nowy obraz."""
+    if not is_edited(p):
+        return a
+    P = {**EDIT_DEFAULTS, **p}
+    # --- geometria
+    rot = int(P["rotate"]) % 360
+    if rot:
+        a = np.rot90(a, k=-(rot // 90))
+    if P["flip"]:
+        a = a[:, ::-1]
+    ang = float(P["straighten"])
+    if abs(ang) > 0.01 and cv2 is not None:
+        h, w = a.shape[:2]
+        r = np.deg2rad(abs(ang))
+        s = max((w * np.cos(r) + h * np.sin(r)) / w, (w * np.sin(r) + h * np.cos(r)) / h)
+        M = cv2.getRotationMatrix2D((w / 2, h / 2), -ang, s)
+        a = cv2.warpAffine(np.ascontiguousarray(a), M, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+    a = np.ascontiguousarray(a, dtype=np.float32)
+    h, w = a.shape[:2]
+    side = max(h, w)
+    k = side / float(full_res_side or side)  # przeliczenie promieni filtrów dla podglądu
+    # --- balans bieli i ekspozycja (w przestrzeni liniowej)
+    lin = np.power(np.clip(a, 0, None), 2.2)
+    t, ti = P["temp"] / 100.0, P["tint"] / 100.0
+    if t or ti:
+        lin *= np.array([1 + 0.30 * t, 1 - 0.25 * ti, 1 - 0.30 * t], np.float32)
+    if P["exposure"]:
+        lin *= 2.0 ** float(P["exposure"])
+    a = np.power(np.clip(lin, 0, None), 1 / 2.2)
+    del lin
+    # --- usuwanie mgły
+    d = P["dehaze"] / 100.0
+    if d and cv2 is not None:
+        dark = cv2.GaussianBlur(a.min(axis=2), (0, 0), max(2, side / 40))
+        if d > 0:
+            a = (a - d * 0.6 * dark[..., None] * 0.6) / (1 - d * 0.6 * 0.6)
+            g = a.mean(axis=2, keepdims=True)
+            a = g + (a - g) * (1 + 0.25 * d)
+        else:
+            a = a + (-d) * 0.35 * (0.8 - a)
+    # --- tony (na jasności, z zachowaniem kolorów)
+    L = (0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2])
+    L0 = np.clip(L, 1e-4, None)
+    L1 = L.copy()
+    if P["shadows"]:
+        L1 = L1 + P["shadows"] / 100.0 * 0.7 * (1 - _smooth(0.0, 0.55, L1)) * np.clip(L1, 0, 1) * (1 - np.clip(L1, 0, 1)) * 2
+    if P["highlights"]:
+        L1 = L1 + P["highlights"] / 100.0 * 0.6 * _smooth(0.45, 1.0, L1) * np.clip(L1, 0, 1.2) * np.clip(1.25 - L1, 0, 1)
+    if P["whites"] or P["blacks"]:
+        b0 = -P["blacks"] / 100.0 * 0.08
+        w0 = 1 - P["whites"] / 100.0 * 0.10
+        L1 = (L1 - b0) / (w0 - b0)
+    if P["contrast"]:
+        c = P["contrast"] / 100.0
+        x = np.clip(L1, 0, 1)
+        L1 = L1 + c * (x * x * (3 - 2 * x) - x)
+    if P["clarity"] and cv2 is not None:
+        blur = cv2.GaussianBlur(L1, (0, 0), max(2, side / 70))
+        mid = 4 * np.clip(L1, 0, 1) * (1 - np.clip(L1, 0, 1))
+        L1 = L1 + P["clarity"] / 100.0 * 0.9 * (L1 - blur) * (0.4 + 0.6 * mid)
+    if not np.shares_memory(L1, L) or True:
+        gain = L1 / L0
+        dark = L < 0.02
+        a = np.where(dark[..., None], a + (L1 - L)[..., None], a * gain[..., None])
+    # --- kolor
+    g = (0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2])[..., None]
+    if P["bw"]:
+        a = np.repeat(g, 3, axis=2)
+    else:
+        sat = 1 + P["saturation"] / 100.0
+        vib = P["vibrance"] / 100.0
+        if sat != 1 or vib:
+            cur = np.clip(a.max(axis=2, keepdims=True) - a.min(axis=2, keepdims=True), 0, 1)
+            a = g + (a - g) * (sat + vib * 0.9 * (1 - cur))
+    # --- styl LUT
+    if P["lut"] and os.path.exists(P["lut"]):
+        try:
+            a = apply_lut(np.clip(a, 0, 1), P["lut"], P["lut_strength"])
+        except Exception:
+            pass
+    # --- szum i ostrość
+    if P["noise"] and cv2 is not None:
+        n = P["noise"] / 100.0
+        ycc = cv2.cvtColor(np.clip(a, 0, 1).astype(np.float32), cv2.COLOR_RGB2YCrCb)
+        sig = max(1.0, 3 * n * max(k, 0.3) * 4)
+        ycc[..., 1] = cv2.GaussianBlur(ycc[..., 1], (0, 0), sig)
+        ycc[..., 2] = cv2.GaussianBlur(ycc[..., 2], (0, 0), sig)
+        ycc[..., 0] = cv2.bilateralFilter(ycc[..., 0], 0, 0.02 + 0.10 * n, max(1.0, 3 * n * max(k, 0.3) * 2))
+        a = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+    if P["sharpen"] and cv2 is not None:
+        sg = max(0.6, 1.0 * max(k, 0.5))
+        bl = cv2.GaussianBlur(a, (0, 0), sg)
+        a = a + (P["sharpen"] / 100.0) * 1.3 * (a - bl)
+    # --- winieta
+    if P["vignette"]:
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        rr = np.sqrt(((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2) / 1.4142135
+        a = a * (1 + P["vignette"] / 100.0 * 0.85 * _smooth(0.35, 1.0, rr))[..., None]
+    return np.clip(a, 0, 1)
+
+
+def auto_params(a):
+    """Proste „Auto”: jasność środka, czernie i biele z percentyli."""
+    L = 0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2]
+    med = float(np.median(L))
+    lo, hi = float(np.percentile(L, 0.5)), float(np.percentile(L, 99.5))
+    ev = 0.0 if med <= 0 else float(np.clip(np.log2(0.42 / med) * 2.2 * 0.5, -2, 2))
+    return {"exposure": round(ev, 2), "blacks": int(np.clip(-(lo - 0.015) / 0.0008, -60, 40)),
+            "whites": int(np.clip((0.985 - hi) / 0.001 * 0.8, -40, 60)), "vibrance": 15,
+            "highlights": -20 if hi > 0.97 else 0, "shadows": 15 if med < 0.3 else 0}
+
+
+def edited_image(p_photo, params, max_side):
+    """Obraz zdjęcia po edycji (do podglądu / miniatury)."""
+    if p_photo.kind == "raw" and rawpy is not None and is_edited(params):
+        a = raw_base(p_photo.path, half=True)
+        full = max(a.shape[:2]) * 2
+        im = float_to_pil(a)
+        im.thumbnail((max_side, max_side))
+        a = pil_to_float(im)
+    else:
+        im = open_any(p_photo.path, p_photo.kind, max_side)
+        try:
+            with Image.open(p_photo.path) as src:
+                full = max(src.size)
+        except Exception:
+            full = max(im.size)
+        a = pil_to_float(im)
+    return float_to_pil(apply_edits(a, params, full))
+
+
+# ---------------------------------------------------------------- wykres jasności (histogram)
+class Histogram(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setFixedHeight(90)
+        self.hist = None
+
+    def set_image(self, a):
+        if a is None:
+            self.hist = None
+        else:
+            s = a[::4, ::4].reshape(-1, 3)
+            self.hist = [np.histogram(s[:, c], bins=64, range=(0, 1))[0].astype(np.float32) for c in range(3)]
+            m = max(float(h.max()) for h in self.hist) or 1
+            self.hist = [np.sqrt(h / m) for h in self.hist]
+        self.update()
+
+    def paintEvent(self, e):
+        pt = QPainter(self)
+        pt.fillRect(self.rect(), QColor("#16191d"))
+        if not self.hist:
+            return
+        w, h = self.width(), self.height()
+        cols = [QColor(230, 70, 70, 120), QColor(70, 200, 90, 120), QColor(80, 130, 240, 120)]
+        pt.setPen(Qt.NoPen)
+        for c in range(3):
+            pt.setBrush(cols[c])
+            bw = w / 64
+            for i, v in enumerate(self.hist[c]):
+                pt.drawRect(int(i * bw), int(h - v * (h - 4)), int(bw + 1), int(v * (h - 4)))
+        pt.setPen(QColor(255, 255, 255, 40))
+        for q in (0.25, 0.5, 0.75):
+            pt.drawLine(int(w * q), 0, int(w * q), h)
+
+
+class ResetSlider(QSlider):
+    def __init__(self, *a):
+        super().__init__(*a)
+        self.default = 0
+
+    def mouseDoubleClickEvent(self, e):
+        self.setValue(self.default)
+
+
+# ---------------------------------------------------------------- okno edytora
+class EditorDialog(QDialog):
+    rendered = Signal(int, QImage, object)
+    base_ready = Signal(int, object, int)
+
+    def __init__(self, win, photos, idx=0):
+        super().__init__(win)
+        self.win = win
+        self.photos = [p for p in photos if p.kind in ("img", "raw")]
+        self.idx = min(idx, max(len(self.photos) - 1, 0))
+        self.setWindowTitle("Edycja zdjęcia")
+        self.resize(1400, 880)
+        self.base = None
+        self.full_side = None
+        self.gen = 0
+        self.params = {}
+        self.undo, self.redo = [], []
+        self.showing_before = False
+        lay = QHBoxLayout(self)
+        left = QVBoxLayout()
+        top = QHBoxLayout()
+        self.b_before = QPushButton("Przed / po (przytrzymaj)")
+        self.b_undo = QPushButton("↶ Cofnij")
+        self.b_redo = QPushButton("↷ Ponów")
+        self.b_reset = QPushButton("Resetuj wszystko")
+        self.b_auto = QPushButton("✨ Auto")
+        for b in (self.b_auto, self.b_before, self.b_undo, self.b_redo, self.b_reset):
+            top.addWidget(b)
+        top.addStretch(1)
+        self.status = QLabel()
+        self.status.setStyleSheet("color:#8a95a1;")
+        top.addWidget(self.status)
+        left.addLayout(top)
+        self.view = QLabel(alignment=Qt.AlignCenter)
+        self.view.setMinimumSize(600, 400)
+        self.view.setStyleSheet("background:#121417;")
+        left.addWidget(self.view, 1)
+        nav = QHBoxLayout()
+        self.b_prev = QPushButton("◀ Poprzednie")
+        self.b_next = QPushButton("Następne ▶")
+        self.name = QLabel()
+        nav.addWidget(self.b_prev)
+        nav.addWidget(self.name, 1, Qt.AlignCenter)
+        nav.addWidget(self.b_next)
+        left.addLayout(nav)
+        lay.addLayout(left, 1)
+
+        panel = QWidget()
+        pl = QVBoxLayout(panel)
+        pl.setContentsMargins(6, 0, 6, 0)
+        self.histo = Histogram()
+        pl.addWidget(self.histo)
+        quick = QHBoxLayout()
+        b_l = QPushButton("⟲ 90°")
+        b_r = QPushButton("⟳ 90°")
+        b_f = QPushButton("⇋ Odbij")
+        self.c_bw = QCheckBox("Czarno-białe")
+        for b in (b_l, b_r, b_f):
+            quick.addWidget(b)
+        quick.addWidget(self.c_bw)
+        pl.addLayout(quick)
+        st = QHBoxLayout()
+        self.style_box = QComboBox()
+        self.style_box.setMinimumWidth(170)
+        st.addWidget(QLabel("Styl:"))
+        st.addWidget(self.style_box, 1)
+        pl.addLayout(st)
+        st2 = QHBoxLayout()
+        b_save_style = QPushButton("Zapisz jako styl…")
+        b_import = QPushButton("Wczytaj LUT / Lightroom…")
+        st2.addWidget(b_save_style)
+        st2.addWidget(b_import)
+        pl.addLayout(st2)
+        self.lut_row = QHBoxLayout()
+        self.lut_lab = QLabel()
+        self.lut_lab.setStyleSheet("color:#8a95a1;")
+        self.lut_str = ResetSlider(Qt.Horizontal)
+        self.lut_str.setRange(0, 100)
+        self.lut_str.default = 100
+        self.lut_off = QPushButton("✕")
+        self.lut_off.setFixedWidth(28)
+        self.lut_row.addWidget(self.lut_lab)
+        self.lut_row.addWidget(self.lut_str, 1)
+        self.lut_row.addWidget(self.lut_off)
+        pl.addLayout(self.lut_row)
+
+        self.sliders = {}
+        for group, items in SLIDERS:
+            lab = QLabel(f"<b>{group}</b>")
+            lab.setStyleSheet("padding-top:8px;")
+            pl.addWidget(lab)
+            for key, title, lo, hi, scale in items:
+                row = QHBoxLayout()
+                tl = QLabel(title)
+                tl.setMinimumWidth(120)
+                sl = ResetSlider(Qt.Horizontal)
+                sl.setRange(lo, hi)
+                sl.default = 0
+                val = QLabel("0")
+                val.setFixedWidth(42)
+                val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                row.addWidget(tl)
+                row.addWidget(sl, 1)
+                row.addWidget(val)
+                pl.addLayout(row)
+                self.sliders[key] = (sl, val, scale)
+                sl.valueChanged.connect(lambda v, k=key: self.slider_changed(k, v))
+        hint = QLabel("Dwuklik na suwaku = wartość 0. Oryginał zdjęcia nie jest zmieniany.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a95a1;font-size:11px;padding-top:6px;")
+        pl.addWidget(hint)
+        cp = QHBoxLayout()
+        b_copy = QPushButton("Kopiuj ustawienia")
+        self.b_paste = QPushButton("Wklej")
+        cp.addWidget(b_copy)
+        cp.addWidget(self.b_paste)
+        pl.addLayout(cp)
+        self.b_all = QPushButton("Zastosuj do wszystkich otwartych")
+        pl.addWidget(self.b_all)
+        pl.addStretch(1)
+        bl = QHBoxLayout()
+        b_exp = QPushButton("⇪ Eksport…")
+        b_done = QPushButton("Gotowe")
+        b_done.setStyleSheet("font-weight:bold;padding:8px 18px;")
+        bl.addWidget(b_exp)
+        bl.addStretch(1)
+        bl.addWidget(b_done)
+        pl.addLayout(bl)
+        scroll = QScrollArea()
+        scroll.setWidget(panel)
+        scroll.setWidgetResizable(True)
+        scroll.setFixedWidth(390)
+        lay.addWidget(scroll)
+
+        self.timer = QTimer(self, singleShot=True, interval=40)
+        self.timer.timeout.connect(self.render)
+        self.settle = QTimer(self, singleShot=True, interval=600)
+        self.settle.timeout.connect(self.commit)
+        self.rendered.connect(self.on_rendered)
+        self.base_ready.connect(self.on_base)
+        self.b_before.pressed.connect(lambda: self.set_before(True))
+        self.b_before.released.connect(lambda: self.set_before(False))
+        self.b_undo.clicked.connect(self.do_undo)
+        self.b_redo.clicked.connect(self.do_redo)
+        self.b_reset.clicked.connect(lambda: self.set_params({}))
+        self.b_auto.clicked.connect(self.do_auto)
+        b_l.clicked.connect(lambda: self.change(rotate=(self.params.get("rotate", 0) - 90) % 360))
+        b_r.clicked.connect(lambda: self.change(rotate=(self.params.get("rotate", 0) + 90) % 360))
+        b_f.clicked.connect(lambda: self.change(flip=not self.params.get("flip", False)))
+        self.c_bw.toggled.connect(lambda v: self.change(bw=v))
+        self.style_box.activated.connect(self.apply_style)
+        b_save_style.clicked.connect(self.save_style)
+        b_import.clicked.connect(self.import_style)
+        self.lut_str.valueChanged.connect(lambda v: self.change(lut_strength=v, quiet=True))
+        self.lut_off.clicked.connect(lambda: self.change(lut="", lut_strength=100))
+        b_copy.clicked.connect(self.copy_params)
+        self.b_paste.clicked.connect(self.paste_params)
+        self.b_all.clicked.connect(self.apply_all)
+        self.b_prev.clicked.connect(lambda: self.go(-1))
+        self.b_next.clicked.connect(lambda: self.go(1))
+        b_exp.clicked.connect(self.export)
+        b_done.clicked.connect(self.accept)
+        QShortcut(QKeySequence("Ctrl+Z"), self, activated=self.do_undo)
+        QShortcut(QKeySequence("Ctrl+Y"), self, activated=self.do_redo)
+        QShortcut(QKeySequence("Ctrl+C"), self, activated=self.copy_params)
+        QShortcut(QKeySequence("Ctrl+V"), self, activated=self.paste_params)
+        self.fill_styles()
+        self.load_photo()
+
+    # ----- zdjęcie
+    def cur(self):
+        return self.photos[self.idx]
+
+    def load_photo(self):
+        if not self.photos:
+            return
+        p = self.cur()
+        self.params = dict(self.win.st.edits.get(p.path, {}))
+        self.undo, self.redo = [], []
+        self.last_committed = dict(self.params)
+        self.sync_ui()
+        self.name.setText(f"{p.name}   ({self.idx + 1} / {len(self.photos)})")
+        self.b_prev.setEnabled(self.idx > 0)
+        self.b_next.setEnabled(self.idx < len(self.photos) - 1)
+        self.b_all.setVisible(len(self.photos) > 1)
+        self.base = None
+        self.view.setText("Wczytywanie…")
+        self.status.setText("RAW – wywoływanie…" if p.kind == "raw" else "")
+        idx = self.idx
+        scr = self.screen().size() if self.screen() else QSize(1920, 1080)
+        side = int(min(1300, max(scr.width(), scr.height()) * 0.7))
+
+        def work():
+            try:
+                if p.kind == "raw" and rawpy is not None:
+                    a = raw_base(p.path, half=True)
+                    full = max(a.shape[:2]) * 2
+                    im = float_to_pil(a)
+                    im.thumbnail((side, side))
+                    a = pil_to_float(im)
+                else:
+                    im = open_any(p.path, p.kind, side)
+                    with Image.open(p.path) as src:
+                        full = max(src.size)
+                    a = pil_to_float(im)
+            except Exception:
+                a, full = None, 0
+            self.base_ready.emit(idx, a, full)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_base(self, idx, a, full):
+        if idx != self.idx:
+            return
+        if a is None:
+            self.view.setText("Nie można otworzyć zdjęcia")
+            return
+        self.base, self.full_side = a, full
+        self.status.setText("")
+        self.render()
+
+    def go(self, d):
+        self.commit()
+        n = self.idx + d
+        if 0 <= n < len(self.photos):
+            self.idx = n
+            self.load_photo()
+
+    # ----- parametry
+    def sync_ui(self):
+        P = {**EDIT_DEFAULTS, **self.params}
+        for k, (sl, val, scale) in self.sliders.items():
+            sl.blockSignals(True)
+            sl.setValue(int(round(P[k] * scale)))
+            sl.blockSignals(False)
+            self.show_val(k)
+        self.c_bw.blockSignals(True)
+        self.c_bw.setChecked(bool(P["bw"]))
+        self.c_bw.blockSignals(False)
+        has_lut = bool(P["lut"])
+        self.lut_lab.setText("LUT: " + os.path.splitext(os.path.basename(P["lut"]))[0][:22] if has_lut else "")
+        for w in (self.lut_lab, self.lut_str, self.lut_off):
+            w.setVisible(has_lut)
+        self.lut_str.blockSignals(True)
+        self.lut_str.setValue(int(P["lut_strength"]))
+        self.lut_str.blockSignals(False)
+        self.b_undo.setEnabled(bool(self.undo))
+        self.b_redo.setEnabled(bool(self.redo))
+        self.b_paste.setEnabled(bool(self.win.copied_edits))
+
+    def show_val(self, k):
+        sl, val, scale = self.sliders[k]
+        v = sl.value() / scale
+        val.setText(f"{v:+.2f}" if scale == 100 else f"{v:+.1f}" if scale == 10 else f"{int(v):+d}")
+        if sl.value() == 0:
+            val.setText("0")
+
+    def slider_changed(self, k, v):
+        sl, val, scale = self.sliders[k]
+        self.params[k] = v / scale if scale != 1 else int(v)
+        self.show_val(k)
+        self.changed()
+
+    def change(self, quiet=False, **kw):
+        self.params.update(kw)
+        if not quiet:
+            self.sync_ui()
+        self.changed()
+
+    def changed(self):
+        self.clean()
+        self.timer.start()
+        self.settle.start()
+
+    def clean(self):
+        self.params = {k: v for k, v in self.params.items() if k in EDIT_DEFAULTS and v != EDIT_DEFAULTS[k]}
+
+    def set_params(self, params):
+        self.params = dict(params)
+        self.sync_ui()
+        self.changed()
+
+    def commit(self):
+        self.settle.stop()
+        if not self.photos:
+            return
+        self.clean()
+        if self.params != self.last_committed:
+            self.undo.append(self.last_committed)
+            self.redo.clear()
+            self.last_committed = dict(self.params)
+            self.win.set_edits(self.cur(), self.params)
+        self.b_undo.setEnabled(bool(self.undo))
+        self.b_redo.setEnabled(bool(self.redo))
+
+    def do_undo(self):
+        self.commit()
+        if self.undo:
+            self.redo.append(dict(self.params))
+            self.params = self.undo.pop()
+            self.last_committed = dict(self.params)
+            self.win.set_edits(self.cur(), self.params)
+            self.sync_ui()
+            self.render()
+
+    def do_redo(self):
+        if self.redo:
+            self.undo.append(dict(self.params))
+            self.params = self.redo.pop()
+            self.last_committed = dict(self.params)
+            self.win.set_edits(self.cur(), self.params)
+            self.sync_ui()
+            self.render()
+
+    def do_auto(self):
+        if self.base is None:
+            return
+        geo = {k: self.params[k] for k in GEOM_KEYS if k in self.params}
+        self.set_params({**auto_params(self.base), **geo})
+
+    # ----- style
+    def fill_styles(self):
+        self.style_box.clear()
+        self.style_box.addItem("— wybierz styl —", None)
+        for n in self.win.st.styles:
+            self.style_box.addItem("★ " + n, ("user", n))
+        for n in BUILTIN_STYLES:
+            self.style_box.addItem(n, ("builtin", n))
+
+    def apply_style(self, i):
+        d = self.style_box.itemData(i)
+        if not d:
+            return
+        src = self.win.st.styles if d[0] == "user" else BUILTIN_STYLES
+        st = src.get(d[1], {})
+        geo = {k: self.params[k] for k in GEOM_KEYS if k in self.params}
+        self.set_params({**st, **geo})
+        self.style_box.setCurrentIndex(0)
+
+    def save_style(self):
+        name, ok = QInputDialog.getText(self, "Zapisz styl", "Nazwa stylu (np. Góry – zachód):")
+        if ok and name.strip():
+            self.clean()
+            self.win.st.styles[name.strip()] = {k: v for k, v in self.params.items() if k not in GEOM_KEYS}
+            self.win.st.save()
+            self.fill_styles()
+
+    def import_style(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Wczytaj styl", str(Path.home()),
+                                           "Style (*.cube *.xmp);;LUT (*.cube);;Lightroom (*.xmp)")
+        if not f:
+            return
+        try:
+            if f.lower().endswith(".cube"):
+                d = CFG_DIR / "style"
+                d.mkdir(parents=True, exist_ok=True)
+                dst = d / os.path.basename(f)
+                if os.path.normcase(str(dst)) != os.path.normcase(f):
+                    shutil.copy2(f, dst)
+                load_cube(str(dst))
+                name = os.path.splitext(os.path.basename(f))[0]
+                self.win.st.styles["LUT: " + name] = {"lut": str(dst), "lut_strength": 100}
+                self.change(lut=str(dst), lut_strength=100)
+            else:
+                st = parse_xmp(f)
+                name = os.path.splitext(os.path.basename(f))[0]
+                self.win.st.styles["Lightroom: " + name] = st
+                geo = {k: self.params[k] for k in GEOM_KEYS if k in self.params}
+                self.set_params({**st, **geo})
+            self.win.st.save()
+            self.fill_styles()
+            self.status.setText(f"Wczytano styl „{name}” – jest teraz na liście stylów.")
+        except Exception as e:
+            QMessageBox.warning(self, APP_NAME, f"Nie udało się wczytać stylu:\n{e}")
+
+    # ----- kopiuj / wklej
+    def copy_params(self):
+        self.clean()
+        self.win.copied_edits = {k: v for k, v in self.params.items() if k not in GEOM_KEYS}
+        self.b_paste.setEnabled(True)
+        self.status.setText("Skopiowano ustawienia (bez obrotu i prostowania).")
+
+    def paste_params(self):
+        if self.win.copied_edits:
+            geo = {k: self.params[k] for k in GEOM_KEYS if k in self.params}
+            self.set_params({**self.win.copied_edits, **geo})
+
+    def apply_all(self):
+        self.commit()
+        st = {k: v for k, v in self.params.items() if k not in GEOM_KEYS}
+        for p in self.photos:
+            geo = {k: v for k, v in self.win.st.edits.get(p.path, {}).items() if k in GEOM_KEYS}
+            self.win.set_edits(p, {**st, **geo})
+        self.status.setText(f"Ustawienia zastosowane do {len(self.photos)} zdjęć.")
+
+    # ----- podgląd
+    def set_before(self, on):
+        self.showing_before = on
+        self.render()
+
+    def render(self):
+        if self.base is None:
+            return
+        self.gen += 1
+        g, base, params, full = self.gen, self.base, dict(self.params), self.full_side
+        before = self.showing_before
+
+        def work():
+            try:
+                a = base if before else apply_edits(base, params, full)
+                q = pil_to_qimage(float_to_pil(a))
+            except Exception as e:
+                a, q = None, placeholder("Błąd: " + str(e)[:30], 600)
+            self.rendered.emit(g, q, a)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_rendered(self, g, img, a):
+        if g != self.gen:
+            return
+        pm = QPixmap.fromImage(img)
+        self.view.setPixmap(pm.scaled(self.view.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        self.histo.set_image(a)
+        self.status.setText("PRZED edycją" if self.showing_before else "")
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self.timer.start()
+
+    def export(self):
+        self.commit()
+        self.win.export([self.cur()])
+
+    def done(self, r):
+        self.commit()
+        super().done(r)
+
+
+# ---------------------------------------------------------------- wygląd
+def dark_palette():
+    from PySide6.QtGui import QPalette
+    p = QPalette()
+    base, alt, text = QColor("#1e2227"), QColor("#262b31"), QColor("#e3e7eb")
+    p.setColor(QPalette.Window, QColor("#23272d"))
+    p.setColor(QPalette.WindowText, text)
+    p.setColor(QPalette.Base, base)
+    p.setColor(QPalette.AlternateBase, alt)
+    p.setColor(QPalette.ToolTipBase, QColor("#2f353c"))
+    p.setColor(QPalette.ToolTipText, text)
+    p.setColor(QPalette.Text, text)
+    p.setColor(QPalette.Button, QColor("#2c3238"))
+    p.setColor(QPalette.ButtonText, text)
+    p.setColor(QPalette.BrightText, QColor("#ff6b6b"))
+    p.setColor(QPalette.Highlight, QColor("#3b6ea5"))
+    p.setColor(QPalette.HighlightedText, QColor("#ffffff"))
+    p.setColor(QPalette.Link, QColor("#6fa8ff"))
+    p.setColor(QPalette.PlaceholderText, QColor("#7d8791"))
+    for role in (QPalette.WindowText, QPalette.Text, QPalette.ButtonText):
+        p.setColor(QPalette.Disabled, role, QColor("#6b737b"))
+    return p
 
 
 # ---------------------------------------------------------------- okna pomocnicze
@@ -1949,10 +3032,92 @@ class MainWindow(QMainWindow):
         self.st = Settings()
         self.photos, self.vis = [], []
         self.scanner = None
-        self.setWindowTitle(APP_NAME)
+        self.copied_edits = None
+        self.updater = UpdateChecker()
+        self.updater.found.connect(self.update_found)
+        self.updater.none.connect(lambda m: QMessageBox.information(self, APP_NAME, m))
+        self.setWindowTitle(f"{APP_NAME}  {app_version()}")
         self.resize(1400, 860)
         self.build_ui()
         QTimer.singleShot(50, self.start)
+        QTimer.singleShot(4000, self.auto_check_update)
+
+    def auto_check_update(self):
+        today = datetime.date.today().isoformat()
+        if self.st.auto_update and self.st.last_update_check != today:
+            self.st.last_update_check = today
+            self.st.save()
+            self.updater.check(manual=False)
+
+    def update_found(self, info):
+        body = (info.get("body") or "").strip()
+        box = QMessageBox(self)
+        box.setWindowTitle("Nowa wersja")
+        box.setText(f"Dostępna jest nowa wersja programu:\n{info.get('name', '')}\n\n"
+                    f"Masz wersję {app_version()}.")
+        if body:
+            box.setDetailedText(body)
+        b_go = box.addButton("Aktualizuj teraz", QMessageBox.AcceptRole)
+        box.addButton("Później", QMessageBox.RejectRole)
+        box.exec()
+        if box.clickedButton() == b_go:
+            self.st.save()
+            download_and_install(self, info)
+
+    def set_rating(self, photos, r):
+        for p in photos:
+            if r:
+                self.st.ratings[p.path] = r
+            else:
+                self.st.ratings.pop(p.path, None)
+        self.st.save()
+        self.model.layoutChanged.emit()
+        if self.rate.currentIndex():
+            QTimer.singleShot(300, self.refresh)
+
+    def set_edits(self, p, params):
+        params = {k: v for k, v in (params or {}).items() if k in EDIT_DEFAULTS and v != EDIT_DEFAULTS[k]}
+        if is_edited(params):
+            self.st.edits[p.path] = params
+        else:
+            self.st.edits.pop(p.path, None)
+        self.st.save()
+        self.model.cache.pop(p.path, None)
+        r = self.model.row_of.get(p.path)
+        if r is not None:
+            ix = self.model.index(r)
+            self.model.dataChanged.emit(ix, ix)
+
+    def selected(self):
+        rows = sorted({i.row() for i in self.grid.selectedIndexes()})
+        return [self.model.items[r] for r in rows]
+
+    def edit_photos(self, ps=None, start=None):
+        ps = ps if ps is not None else self.selected()
+        if len(ps) <= 1:  # jedno zdjęcie -> całe bieżące zdjęcia do przewijania
+            cur = ps[0] if ps else (self.model.items[self.grid.currentIndex().row()]
+                                    if self.grid.currentIndex().isValid() else None)
+            ps = [p for p in self.model.items if p.kind != "video"]
+            start = ps.index(cur) if cur in ps else 0
+        ps = [p for p in ps if p.kind != "video"]
+        if not ps:
+            QMessageBox.information(self, APP_NAME, "Zaznacz zdjęcie do edycji (filmów nie edytujemy).")
+            return
+        EditorDialog(self, ps, start or 0).exec()
+        self.model.layoutChanged.emit()
+
+    def paste_edits(self, ps):
+        if not self.copied_edits:
+            return
+        for p in ps:
+            if p.kind == "video":
+                continue
+            geo = {k: v for k, v in self.st.edits.get(p.path, {}).items() if k in GEOM_KEYS}
+            self.set_edits(p, {**self.copied_edits, **geo})
+
+    def copy_edits(self, p):
+        self.copied_edits = {k: v for k, v in self.st.edits.get(p.path, {}).items() if k not in GEOM_KEYS}
+        self.statusBar().showMessage("Skopiowano ustawienia edycji – zaznacz inne zdjęcia i wybierz „Wklej”.", 6000)
 
     def build_ui(self):
         top = QWidget()
@@ -1972,7 +3137,12 @@ class MainWindow(QMainWindow):
         self.dev = QComboBox()
         self.dev.setMinimumWidth(150)
         tl.addWidget(self.dev)
-        self.fav_only = QCheckBox("★ Tylko ulubione")
+        tl.addWidget(QLabel("Ocena:"))
+        self.rate = QComboBox()
+        self.rate.addItems(["Wszystkie", "★ i więcej", "★★ i więcej", "★★★ i więcej", "★★★★ i więcej",
+                            "★★★★★", "Bez odrzuconych", "Tylko odrzucone", "Bez oceny"])
+        tl.addWidget(self.rate)
+        self.fav_only = QCheckBox("♥ Tylko ulubione")
         tl.addWidget(self.fav_only)
         b_fold = QPushButton("📁 Foldery…")
         b_fold.clicked.connect(self.edit_folders)
@@ -1990,6 +3160,14 @@ class MainWindow(QMainWindow):
         menu.addAction("Urządzenia – nazwy…", self.edit_devices)
         menu.addAction("Czas pokazu slajdów…", self.edit_slide)
         menu.addAction("Odśwież (F5)", self.start)
+        menu.addSeparator()
+        menu.addAction("Sprawdź aktualizacje…", lambda: self.updater.check(manual=True))
+        a_au = QAction("Sprawdzaj aktualizacje przy starcie", self, checkable=True, checked=self.st.auto_update)
+        a_au.toggled.connect(lambda v: (setattr(self.st, "auto_update", v), self.st.save()))
+        menu.addAction(a_au)
+        a_light = QAction("Jasny wygląd (po ponownym uruchomieniu)", self, checkable=True, checked=self.st.light)
+        a_light.toggled.connect(lambda v: (setattr(self.st, "light", v), self.st.save()))
+        menu.addAction(a_light)
         menu.addSeparator()
         menu.addAction("Pomoc", self.help)
         self.more.setMenu(menu)
@@ -2034,6 +3212,9 @@ class MainWindow(QMainWindow):
         self.b_info.setCheckable(True)
         self.b_info.setChecked(self.st.show_info)
         head.addWidget(self.b_info)
+        b_edit = QPushButton("✎ Edycja")
+        b_edit.clicked.connect(lambda: self.edit_photos())
+        head.addWidget(b_edit)
         b_exp = QPushButton("⇪ Eksport / kadrowanie")
         b_exp.clicked.connect(self.export_selected)
         head.addWidget(b_exp)
@@ -2075,6 +3256,12 @@ class MainWindow(QMainWindow):
         self.search.textChanged.connect(lambda: self.timer.start())
         self.dev.currentIndexChanged.connect(self.refresh)
         self.kind.currentIndexChanged.connect(self.refresh)
+        self.rate.currentIndexChanged.connect(self.refresh)
+        keys = [(str(n), lambda n=n: self.set_rating(self.selected(), n)) for n in range(6)]
+        keys += [("X", lambda: self.set_rating(self.selected(), -1)), ("E", lambda: self.edit_photos())]
+        for seq, fn in keys:  # tylko gdy aktywne są miniatury (nie w polu wyszukiwania)
+            sc = QShortcut(QKeySequence(seq), self.grid, activated=fn)
+            sc.setContext(Qt.WidgetShortcut)
         self.fav_only.toggled.connect(self.refresh)
         for a in (self.a_rep, self.a_raw, self.a_dup):
             a.toggled.connect(self.opt_changed)
@@ -2207,6 +3394,8 @@ class MainWindow(QMainWindow):
         dm = self.st.devices
         fav = self.fav_only.isChecked()
         kind = self.kind.currentIndex()
+        rate = self.rate.currentIndex()
+        ratings = self.st.ratings
         out = []
         for p in self.photos:
             if p.repeat and self.st.hide_repeats:
@@ -2225,6 +3414,12 @@ class MainWindow(QMainWindow):
                 continue
             if fav and p.path not in self.st.favorites:
                 continue
+            if rate:
+                r = ratings.get(p.path, 0)
+                if 1 <= rate <= 5 and r < rate:
+                    continue
+                if rate == 6 and r == -1 or rate == 7 and r != -1 or rate == 8 and r != 0:
+                    continue
             if words and not all(w in p.hay for w in words):
                 continue
             out.append(p)
@@ -2240,7 +3435,7 @@ class MainWindow(QMainWindow):
         root_all.setData(0, ROLE_KEY, ("all", None))
         self.tree.addTopLevelItem(root_all)
         nf = sum(1 for p in self.vis if p.path in self.st.favorites)
-        favit = QTreeWidgetItem([f"★ Ulubione  ({nf})"])
+        favit = QTreeWidgetItem([f"♥ Ulubione  ({nf})"])
         favit.setData(0, ROLE_KEY, ("fav", None))
         self.tree.addTopLevelItem(favit)
         years, other = {}, {}
@@ -2270,7 +3465,7 @@ class MainWindow(QMainWindow):
                 ei.setToolTip(0, ed if not ed.startswith("@") else "Zdjęcia z różnych folderów z tego dnia")
                 if place:
                     ei.setFont(0, bold)
-                    ei.setForeground(0, QColor("#1a5fa8"))
+                    ei.setForeground(0, QColor("#1a5fa8" if self.st.light else "#7fb2ff"))
                 yi.addChild(ei)
                 if keep == ("event", ed):
                     sel = ei
@@ -2295,7 +3490,7 @@ class MainWindow(QMainWindow):
         if kind == "all":
             items, title = self.vis, "Wszystkie"
         elif kind == "fav":
-            items, title = [p for p in self.vis if p.path in self.st.favorites], "★ Ulubione"
+            items, title = [p for p in self.vis if p.path in self.st.favorites], "♥ Ulubione"
         elif kind == "year":
             items, title = [p for p in self.vis if p.group == "main" and p.year == val], f"Rok {val}"
         else:
@@ -2330,7 +3525,7 @@ class MainWindow(QMainWindow):
         self.model.layoutChanged.emit()
         it = self.tree.topLevelItem(1)
         if it:
-            it.setText(0, f"★ Ulubione  ({sum(1 for p in self.vis if p.path in self.st.favorites)})")
+            it.setText(0, f"♥ Ulubione  ({sum(1 for p in self.vis if p.path in self.st.favorites)})")
 
     def grid_menu(self, pos):
         rows = sorted({i.row() for i in self.grid.selectedIndexes()})
@@ -2339,8 +3534,19 @@ class MainWindow(QMainWindow):
         ps = [self.model.items[r] for r in rows]
         m = QMenu(self)
         m.addAction("Otwórz podgląd", lambda: self.open_viewer(rows[0]))
+        if any(p.kind != "video" for p in ps):
+            m.addAction("✎ Edytuj" + (f" ({len(ps)})" if len(ps) > 1 else ""), lambda: self.edit_photos(ps))
+            if len(ps) == 1 and ps[0].path in self.st.edits:
+                m.addAction("Kopiuj ustawienia edycji", lambda: self.copy_edits(ps[0]))
+            if self.copied_edits:
+                m.addAction(f"Wklej ustawienia edycji ({len(ps)})", lambda: self.paste_edits(ps))
+            if any(p.path in self.st.edits for p in ps):
+                m.addAction("Cofnij edycję (przywróć oryginał)", lambda: [self.set_edits(p, {}) for p in ps])
+        rm = m.addMenu("Ocena")
+        for n, t in ((5, "★★★★★"), (4, "★★★★"), (3, "★★★"), (2, "★★"), (1, "★"), (0, "bez oceny"), (-1, "✖ odrzuć")):
+            rm.addAction(t, lambda n=n: self.set_rating(ps, n))
         fav = all(p.path in self.st.favorites for p in ps)
-        m.addAction("Usuń z ulubionych" if fav else "★ Dodaj do ulubionych", lambda: self.toggle_fav(ps))
+        m.addAction("Usuń z ulubionych" if fav else "♥ Dodaj do ulubionych", lambda: self.toggle_fav(ps))
         m.addAction(f"⇪ Eksportuj ({len(ps)}) – Facebook, Instagram, wydruk…", lambda: self.export(ps))
         m.addAction(f"Kopiuj zaznaczone ({len(ps)}) do folderu…", lambda: self.copy_to(ps))
         m.addAction("Pokaż w folderze", lambda: show_in_folder(ps[0].path))
@@ -2427,6 +3633,9 @@ class MainWindow(QMainWindow):
         pre_old, pre_new = event_dir + os.sep, new_dir + os.sep
         self.st.favorites = {pre_new + f[len(pre_old):] if f.startswith(pre_old) else f
                              for f in self.st.favorites}
+        for dct in (self.st.ratings, self.st.edits):
+            for k in [k for k in dct if k.startswith(pre_old)]:
+                dct[pre_new + k[len(pre_old):]] = dct.pop(k)
         for p in self.photos:
             if p.event_dir == event_dir:
                 q = describe(p.root, pre_new + p.path[len(pre_old):])
@@ -2469,6 +3678,11 @@ class MainWindow(QMainWindow):
             "• „⇪ Eksport / kadrowanie” – gotowe profile: Facebook (post, zdjęcie w tle, profilowe, wydarzenie,\n"
             "  grupa, relacja), Instagram, WhatsApp, wydruk, tapeta, własne kadrowanie, konwersja formatu.\n"
             "  W każdym profilu zmienisz rozmiar, format, jakość i wyostrzanie. Możesz dodać własne profile.\n"
+            "• Oceny: klawisze 1–5 (gwiazdki), 0 (bez oceny), X (odrzuć) – na miniaturach i w podglądzie.\n"
+            "  Filtr „Ocena” pokazuje np. tylko najlepsze albo tylko odrzucone.\n"
+            "• „✎ Edycja” (klawisz E): suwaki, Auto, style, LUT i presety Lightrooma, przed/po, Ctrl+Z.\n"
+            "  Oryginał nie jest zmieniany. Edycja jest używana w podglądzie i przy eksporcie.\n"
+            "• Ulubione (♥): klawisz F w podglądzie.\n"
             "• „ℹ Informacje” (w podglądzie klawisz I) – aparat, obiektyw, ISO, przysłona, czas, film: długość itd.\n"
             "• Prawy klik na zaznaczonych zdjęciach → „Kopiuj do folderu”.\n"
             "• RAW-y z parą JPG są schowane za JPG (oznaczone „RAW”) – w podglądzie przycisk „Pokaż RAW”.\n"
@@ -2503,6 +3717,8 @@ def main():
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     app.setWindowIcon(make_icon())
+    if not Settings().light:
+        app.setPalette(dark_palette())
     w = MainWindow()
     w.show()
     sys.exit(app.exec())
