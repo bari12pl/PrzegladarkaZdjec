@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.4"
+VERSION = "4.9"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -2438,11 +2438,18 @@ def app_version():
     return VERSION
 
 
-def build_number(v):
+def version_tuple(v):
+    """'v4.9' -> (4, 9). Stare wydania miały znacznik z samym numerem budowy ('v8' = wersja 4.8)."""
     try:
-        return int(str(v).lstrip("v").split(".")[-1])
+        parts = tuple(int(x) for x in str(v).strip().lstrip("vV").split("."))
     except Exception:
-        return 0
+        return ()
+    return (4,) + parts if len(parts) == 1 else parts
+
+
+def build_number(v):  # zgodność ze starszym kodem
+    t = version_tuple(v)
+    return t[-1] if t else 0
 
 
 class UpdateChecker(QObject):
@@ -2458,10 +2465,10 @@ class UpdateChecker(QObject):
                                                       "Accept": "application/vnd.github+json"})
                 with urllib.request.urlopen(req, timeout=10) as r:
                     data = json.loads(r.read().decode("utf-8"))
-                remote = build_number(data.get("tag_name", ""))
-                local = build_number(app_version())
+                remote = version_tuple(data.get("tag_name", ""))
+                local = version_tuple(app_version())
                 asset = next((a for a in data.get("assets", []) if a.get("name", "").endswith("Instalator.exe")), None)
-                if asset and remote > local > 0:
+                if asset and local and remote > local:
                     self.found.emit({"name": data.get("name", ""), "body": data.get("body", ""),
                                      "url": asset["browser_download_url"], "size": asset.get("size", 0)})
                 elif manual:
@@ -4468,8 +4475,6 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("Nowa wersja")
         box.setText(f"Dostępna jest nowa wersja programu:\n{info.get('name', '')}\n\n"
                     f"Masz wersję {app_version()}.")
-        if body:
-            box.setDetailedText(body)
         b_go = box.addButton("Aktualizuj teraz", QMessageBox.AcceptRole)
         box.addButton("Później", QMessageBox.RejectRole)
         box.exec()
@@ -5337,6 +5342,17 @@ def make_icon():
 
 def main():
     app = QApplication(sys.argv)
+    # polskie napisy w standardowych okienkach Qt (Tak/Nie, Anuluj, okna wyboru plików…)
+    try:
+        from PySide6.QtCore import QTranslator, QLibraryInfo, QLocale
+        for name in ("qtbase", "qt"):
+            tr = QTranslator(app)
+            if tr.load(QLocale(QLocale.Polish, QLocale.Poland), name, "_",
+                       QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+                app.installTranslator(tr)
+                break
+    except Exception:
+        pass
     app.setApplicationName(APP_NAME)
     app.setStyle("Fusion")
     app.setWindowIcon(make_icon())

@@ -21,8 +21,13 @@ jobs:
       - name: Instalacja bibliotek
         run: pip install -r requirements.txt
 
-      - name: Numer wersji
-        run: Set-Content -Path wersja.txt -Value "4.${{ github.run_number }}" -Encoding ascii
+      - name: Numer wersji (z pliku przegladarka.py)
+        id: ver
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path przegladarka.py -Pattern '^VERSION = "(.+)"').Matches[0].Groups[1].Value
+          Set-Content -Path wersja.txt -Value $v -Encoding ascii
+          "v=$v" >> $env:GITHUB_OUTPUT
 
       - name: Budowanie programu
         run: pyinstaller --noconfirm --onedir --windowed --name Przegladarka_Zdjec --icon ikona.ico --add-data "wersja.txt;." przegladarka.py
@@ -30,7 +35,7 @@ jobs:
       - name: Budowanie instalatora
         run: |
           choco install innosetup -y --no-progress
-          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DWersja=4.${{ github.run_number }}" setup.iss
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DWersja=${{ steps.ver.outputs.v }}" setup.iss
 
       - name: Wersja bez instalacji
         run: Compress-Archive -Path dist\Przegladarka_Zdjec -DestinationPath Przegladarka_Zdjec_bez_instalacji.zip
@@ -38,8 +43,9 @@ jobs:
       - name: Publikacja do pobrania
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ github.run_number }}
-          name: Przeglądarka zdjęć – wersja 4.${{ github.run_number }}
+          tag_name: v${{ steps.ver.outputs.v }}
+          name: Przeglądarka zdjęć ${{ steps.ver.outputs.v }}
+          make_latest: true
           body: |
             Przegladarka_Zdjec_Instalator.exe – instalacja z menu Start i skrótem na pulpicie (polecane).
             Przegladarka_Zdjec_bez_instalacji.zip – rozpakuj i uruchom Przegladarka_Zdjec.exe.
