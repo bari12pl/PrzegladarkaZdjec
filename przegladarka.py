@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.9"
+VERSION = "4.10"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -4669,7 +4669,12 @@ class MainWindow(QMainWindow):
         split.addWidget(right)
         split.addWidget(self.info_panel)
         split.setStretchFactor(1, 1)
-        split.setSizes(self.st.window.get("panele") or [300, 1000, 300])
+        split.setCollapsible(2, False)  # panel informacji nie może „zniknąć” przy szerokości 0
+        sizes = list(self.st.window.get("panele") or [300, 1000, 300])
+        if len(sizes) != 3:
+            sizes = [300, 1000, 300]
+        sizes[2] = max(sizes[2], 300)
+        split.setSizes(sizes)
         central = QWidget()
         cl = QVBoxLayout(central)
         cl.setContentsMargins(0, 0, 0, 0)
@@ -4708,6 +4713,12 @@ class MainWindow(QMainWindow):
         self.st.show_info = on
         self.st.save()
         self.info_panel.setVisible(on)
+        if on:
+            sz = self.split.sizes()
+            if sz[2] < 250:  # panel był zwinięty – daj mu normalną szerokość
+                sz[1] = max(200, sz[1] - (300 - sz[2]))
+                sz[2] = 300
+                self.split.setSizes(sz)
         self.update_info_panel()
 
     def update_info_panel(self, *_):
