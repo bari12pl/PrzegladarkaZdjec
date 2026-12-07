@@ -40,11 +40,13 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.2"
+VERSION = "4.3"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
 INDEX_FILE = CFG_DIR / "indeks.json"
+DATA_FILE = CFG_DIR / "dane.json"          # oceny, ulubione, edycje, miejsca – osobno od ustawień
+BACKUP_DIR = CFG_DIR / "kopie"
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp", ".gif", ".webp", ".heic", ".heif"}
 RAW_EXT = {".raf", ".rw2", ".dng", ".cr2", ".cr3", ".nef", ".nrw", ".arw", ".srf", ".sr2",
@@ -95,33 +97,68 @@ class Settings:
         self.custom_profiles = d.get("profile_wlasne", [])
         self.profile_overrides = d.get("profile_zmiany", {})
         self.show_info = d.get("panel_informacji", False)
-        self.ratings = d.get("oceny", {})
-        self.edits = d.get("edycje", {})
+        dd = load_json(DATA_FILE, None)
+        if dd is None:  # przejście ze starszej wersji: dane były w ustawieniach
+            dd = {"oceny": d.get("oceny", {}), "edycje": d.get("edycje", {}),
+                  "ulubione": sorted(self.favorites), "kosz": d.get("kosz", {})}
+        self.ratings = dd.get("oceny", {})
+        self.edits = dd.get("edycje", {})
+        self.favorites = set(dd.get("ulubione", sorted(self.favorites)))
+        self.trash = dd.get("kosz", {})
+        self.places = dd.get("miejsca", {})      # miejsca dopisane do dni bez folderu
+        self.fp = dd.get("odciski", {})          # ścieżka -> [nazwa, rozmiar, data] – odnajdywanie przeniesionych
+        self.window = d.get("okno", {})
+        self._data_dump = None
         self.styles = d.get("style", {})
         self.light = d.get("jasny_wyglad", False)
         self.auto_update = d.get("sprawdzaj_aktualizacje", True)
         self.last_update_check = d.get("ostatnie_sprawdzenie", "")
-        self.wm_on = d.get("znak_wodny", False)
-        self.wm_text = d.get("znak_wodny_tekst", "")
-        self.wm_pos = d.get("znak_wodny_miejsce", 0)
-        self.wm_size = d.get("znak_wodny_wielkosc", 1)
-        self.trash = d.get("kosz", {})
+        old_pos = [(1, 1), (0, 1), (0.5, 1), (1, 0)][min(d.get("znak_wodny_miejsce", 0), 3)]
+        self.wm = {"on": d.get("znak_wodny", False), "text": d.get("znak_wodny_tekst", ""), "logo": "",
+                   "font": 0, "color": "#ffffff", "opacity": 80, "size": [3, 4, 6][min(d.get("znak_wodny_wielkosc", 1), 2)],
+                   "x": old_pos[0], "y": old_pos[1], **d.get("znak_wodny_ust", {})}
 
     def save(self):
+        self.save_data()
         save_json(CFG_FILE, {"foldery": self.roots, "urzadzenia": self.devices,
-                             "ulubione": sorted(self.favorites),
                              "pokaz_wszystkie_raw": self.show_all_raw,
                              "pokaz_duplikaty": self.show_dups, "ukryj_powtorzenia": self.hide_repeats,
                              "rozmiar_miniatur": self.thumb, "pokaz_slajdow_sek": self.slide_sec,
                              "eksport_folder": self.export_dir, "eksport_profil": self.export_profile,
                              "profile_wlasne": self.custom_profiles,
                              "profile_zmiany": self.profile_overrides, "panel_informacji": self.show_info,
-                             "oceny": self.ratings, "edycje": self.edits, "style": self.styles,
+                             "style": self.styles, "okno": self.window,
                              "jasny_wyglad": self.light, "sprawdzaj_aktualizacje": self.auto_update,
                              "ostatnie_sprawdzenie": self.last_update_check,
-                             "znak_wodny": self.wm_on, "znak_wodny_tekst": self.wm_text,
-                             "znak_wodny_miejsce": self.wm_pos, "znak_wodny_wielkosc": self.wm_size,
-                             "kosz": self.trash})
+                             "znak_wodny_ust": self.wm})
+
+    def save_data(self):
+        """Dane zapisywane tylko gdy się zmieniły; raz dziennie kopia zapasowa (14 ostatnich)."""
+        data = {"oceny": self.ratings, "edycje": self.edits, "ulubione": sorted(self.favorites),
+                "kosz": self.trash, "miejsca": self.places, "odciski": self.fp}
+        dump = json.dumps(data, ensure_ascii=False, sort_keys=True)
+        if dump == self._data_dump:
+            return
+        try:
+            if DATA_FILE.exists():
+                BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+                today = BACKUP_DIR / f"dane_{datetime.date.today().isoformat()}.json"
+                if not today.exists():
+                    shutil.copy2(DATA_FILE, today)
+                    for old in sorted(BACKUP_DIR.glob("dane_*.json"))[:-14]:
+                        old.unlink()
+        except Exception:
+            pass
+        DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = DATA_FILE.with_suffix(".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(dump)
+        os.replace(tmp, DATA_FILE)
+        self._data_dump = dump
+
+    def remember(self, p):
+        """Odcisk pliku, żeby odnaleźć go po przeniesieniu w Eksploratorze."""
+        self.fp[p.path] = [p.name.lower(), p.size, (p.taken or "")[:19]]
 
 
 # ---------------------------------------------------------------- dane o zdjęciu
@@ -200,6 +237,51 @@ def name_date(name):
         y, mo, d, h, mi, s = m.groups()
         if 1 <= int(mo) <= 12 and 1 <= int(d) <= 31:
             return f"{y}-{mo}-{d} {h}:{mi}:{s}"
+    return None
+
+
+def video_date(path):
+    """Data nagrania z metadanych MP4/MOV (atom mvhd, czas UTC -> czas lokalny)."""
+    import struct
+    try:
+        size_all = os.path.getsize(path)
+        with open(path, "rb") as f:
+            def boxes(start, end):
+                pos = start
+                while pos + 8 <= end:
+                    f.seek(pos)
+                    hdr = f.read(8)
+                    if len(hdr) < 8:
+                        return
+                    size, typ = struct.unpack(">I4s", hdr)
+                    hl = 8
+                    if size == 1:
+                        size = struct.unpack(">Q", f.read(8))[0]
+                        hl = 16
+                    elif size == 0:
+                        size = end - pos
+                    if size < hl:
+                        return
+                    yield typ, pos, size, hl
+                    pos += size
+            for typ, pos, size, hl in boxes(0, size_all):
+                if typ == b"moov":
+                    for t2, p2, s2, h2 in boxes(pos + hl, pos + size):
+                        if t2 == b"mvhd":
+                            f.seek(p2 + h2)
+                            ver = f.read(1)[0]
+                            f.read(3)
+                            ct = struct.unpack(">Q" if ver == 1 else ">I", f.read(8 if ver == 1 else 4))[0]
+                            if ct < 3000000000:  # przed ~1999 – brak sensownej daty
+                                return None
+                            dt = datetime.datetime(1904, 1, 1, tzinfo=datetime.timezone.utc) + \
+                                datetime.timedelta(seconds=ct)
+                            loc = dt.astimezone()
+                            if loc.year > datetime.date.today().year + 1:
+                                return None
+                            return loc.strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return None
     return None
 
 
@@ -311,16 +393,16 @@ class Scanner(QThread):
             c = cache.get(path)
             fujiish = bool(c and c[1] and ("X-" in str(c[1]) or "FINEPIX" in str(c[1]).upper()
                                             or str(c[1]).startswith("GFX")))
-            if c and c[0] == sig and (len(c) >= 4 or not fujiish):
+            if c and c[0] == sig and (len(c) >= 4 or not fujiish) and not (p.kind == "video" and len(c) < 5):
                 p.model, p.taken = c[1], c[2]
                 p.film = c[3] if len(c) >= 4 else None
             else:
                 if p.kind in ("img", "raw"):
                     p.model, p.taken, p.film = read_meta(p)
                 if not p.taken:
-                    p.taken = name_date(p.name) or datetime.datetime.fromtimestamp(
-                        sig[1]).strftime("%Y-%m-%d %H:%M:%S")
-            newcache[path] = [sig, p.model, p.taken, p.film]
+                    p.taken = name_date(p.name) or (video_date(path) if p.kind == "video" else None) or \
+                        datetime.datetime.fromtimestamp(sig[1]).strftime("%Y-%m-%d %H:%M:%S")
+            newcache[path] = [sig, p.model, p.taken, p.film, 2]
             photos.append(p)
             if i % 200 == 0:
                 self.progress.emit(i, total)
@@ -601,7 +683,8 @@ class PanArea(QScrollArea):
 
 
 class Viewer(QDialog):
-    loaded = Signal(str, QImage, str, object)
+    loaded = Signal(object, QImage, str, object)
+    fullres = Signal(object, QImage)
 
     def __init__(self, win, items, row):
         super().__init__(win)
@@ -701,7 +784,9 @@ class Viewer(QDialog):
         self.b_next.clicked.connect(lambda: self.go(1))
         self.b_fav.clicked.connect(self.toggle_fav)
         self.b_show.toggled.connect(self.toggle_show)
-        self.b_zoom.toggled.connect(lambda _: self.fit())
+        self.b_zoom.toggled.connect(self.zoom_changed)
+        self.pre, self.pre_order, self.loading = {}, [], set()
+        self.full_key, self.full_pm = None, None
         self.b_raw.clicked.connect(self.show_raw_pair)
         self.area.clicked.connect(lambda: self.b_zoom.toggle())
         self.b_exp.clicked.connect(lambda: self.win.export([self.cur()]))
@@ -716,6 +801,7 @@ class Viewer(QDialog):
         self.slide.timeout.connect(self.slide_next)
         self.full = None
         self.loaded.connect(self.on_loaded)
+        self.fullres.connect(self.on_fullres)
         self.showFullScreen()
         self.load()
 
@@ -874,18 +960,33 @@ class Viewer(QDialog):
             return
         self.stack.setCurrentIndex(0)
         self.pic.setText("")
+        key = self.key_of(p)
+        if key in self.pre:  # wczytane wcześniej w tle – od razu
+            self.show_loaded(key)
+            return
         cached = self.win.model.cache.get(p.path)
         self.full = cached.pixmap(THUMB, THUMB) if cached else None
         self.fit()
-        want = p.path
-        scr = self.screen().size() if self.screen() else QSize(1920, 1080)
-        side = max(scr.width(), scr.height()) * 2
+        self.start_job(p)
 
+    def key_of(self, p):
+        return (p.path, edit_hash(self.win.st.edits.get(p.path)))
+
+    def view_side(self):
+        scr = self.screen().size() if self.screen() else QSize(1920, 1080)
+        return max(scr.width(), scr.height())
+
+    def start_job(self, p):
+        key = self.key_of(p)
+        if key in self.loading:
+            return
+        self.loading.add(key)
         params = self.win.st.edits.get(p.path)
+        side = self.view_side()
 
         def work():
             try:
-                im = edited_image(p, params, side) if params else open_any(want, p.kind, side)
+                im = edited_image(p, params, side) if params else open_any(p.path, p.kind, side)
                 q = pil_to_qimage(im)
                 small = im.copy()
                 small.thumbnail((500, 500))
@@ -894,8 +995,65 @@ class Viewer(QDialog):
                 q = placeholder("Nie można otworzyć", 600)
                 arr = None
             det = photo_details(p)
-            self.loaded.emit(want, q, det, arr)
+            self.loaded.emit(key, q, det, arr)
         threading.Thread(target=work, daemon=True).start()
+
+    def prefetch(self):
+        """W tle wczytuje następne i poprzednie zdjęcie – przewijanie bez czekania."""
+        for r in (self.row + 1, self.row + 2, self.row - 1):
+            if 0 <= r < len(self.items) and self.items[r].kind in ("img", "raw"):
+                p = self.items[r]
+                if self.key_of(p) not in self.pre:
+                    self.start_job(p)
+
+    def show_loaded(self, key):
+        q, det, arr = self.pre[key]
+        self.full = QPixmap.fromImage(q)
+        self.info2.setText(det)
+        self.vhist.set_image(arr)
+        self.fit()
+        if self.b_zoom.isChecked():
+            self.load_fullres()
+        QTimer.singleShot(50, self.prefetch)
+
+    def zoom_changed(self, on):
+        if on and self.cur().kind in ("img", "raw"):
+            self.load_fullres()
+        self.fit()
+
+    def load_fullres(self):
+        """Prawdziwe 100%: pełna rozdzielczość zdjęcia (RAW wywoływany w całości)."""
+        p = self.cur()
+        key = self.key_of(p)
+        if self.full_key == key and self.full_pm is not None:
+            self.full = self.full_pm
+            self.fit()
+            return
+        self.info2.setText("Wczytuję pełną rozdzielczość…")
+        params = self.win.st.edits.get(p.path)
+
+        def work():
+            try:
+                if params:
+                    a = raw_base(p.path, half=False) if (p.kind == "raw" and rawpy is not None) \
+                        else pil_to_float(open_full(p))
+                    im = float_to_pil(apply_edits(a, params))
+                else:
+                    im = open_full(p)
+                q = pil_to_qimage(im)
+            except Exception:
+                return
+            self.fullres.emit(key, q)
+        threading.Thread(target=work, daemon=True).start()
+
+    def on_fullres(self, key, img):
+        if key != self.key_of(self.cur()):
+            return
+        self.full_key, self.full_pm = key, QPixmap.fromImage(img)
+        if self.b_zoom.isChecked():
+            self.full = self.full_pm
+            self.fit()
+        self.info2.setText(f"{img.width()} × {img.height()} px  •  " + photo_details(self.cur()))
 
     def _video_end(self, status):
         if status == QMediaPlayer.EndOfMedia and self.cur().kind == "video":
@@ -903,12 +1061,16 @@ class Viewer(QDialog):
                 self.slide_next()
                 self.slide.start(int(self.win.st.slide_sec * 1000))
 
-    def on_loaded(self, path, img, det, arr=None):
-        if path == self.cur().path:
-            self.full = QPixmap.fromImage(img)
-            self.info2.setText(det)
-            self.vhist.set_image(arr)
-            self.fit()
+    def on_loaded(self, key, img, det, arr=None):
+        self.loading.discard(key)
+        self.pre[key] = (img, det, arr)
+        self.pre_order.append(key)
+        while len(self.pre_order) > 7:  # pamiętamy kilka ostatnich
+            old = self.pre_order.pop(0)
+            if old != self.key_of(self.cur()):
+                self.pre.pop(old, None)
+        if self.cur().kind in ("img", "raw") and key == self.key_of(self.cur()):
+            self.show_loaded(key)
 
     def fit(self):
         if not self.full:
@@ -1233,6 +1395,10 @@ class CropView(QWidget):
         self.guide = None
         self._drag = None
         self._corner = None
+        self.wm = None          # ustawienia znaku wodnego do podglądu (albo None)
+        self._wm_rect = None
+        self._wm_drag = None
+        self._logo = (None, None)
 
     def set_image(self, pm):
         self.pm = pm
@@ -1262,6 +1428,7 @@ class CropView(QWidget):
         pt.setRenderHint(QPainter.SmoothPixmapTransform)
         pt.drawPixmap(int(ix), int(iy), int(iw), int(ih), self.pm)
         if not self.active:
+            self.draw_wm(pt, (ix, iy, iw, ih))
             return
         x, y, w, h = self.box()
         shade = QColor(0, 0, 0, 150)
@@ -1304,6 +1471,67 @@ class CropView(QWidget):
             k = self.real_size[0] / iw
             pt.setPen(QColor("#ffffff"))
             pt.drawText(int(x) + 6, int(y + h) - 8, f"{round(w * k)} × {round(h * k)} px")
+        self.draw_wm(pt, (x, y, w, h))
+
+    def target(self):
+        if not self.img_rect():
+            return None
+        return self.box() if self.active else self.img_rect()
+
+    def draw_wm(self, pt, rect):
+        self._wm_rect = None
+        wm = self.wm
+        if not wm or not wm.get("on"):
+            return
+        text = (wm.get("text") or "").strip()
+        rx, ry, rw, rh = rect
+        fs = max(6, wm["size"] / 100.0 * min(rw, rh))
+        name, _f, bold = WM_FONTS[wm.get("font", 0) % len(WM_FONTS)]
+        f = QFont(name.split(" – ")[0])
+        f.setPixelSize(max(4, int(fs)))
+        f.setBold(bold)
+        pt.setFont(f)
+        fm = pt.fontMetrics()
+        tw, th = (fm.horizontalAdvance(text), fm.height()) if text else (0, 0)
+        logo = None
+        if wm.get("logo") and os.path.exists(wm["logo"]):
+            if self._logo[0] != wm["logo"]:
+                self._logo = (wm["logo"], QPixmap(wm["logo"]))
+            logo = self._logo[1]
+        lw = lh = 0
+        if logo is not None and not logo.isNull():
+            lh = fs * (1.5 if text else 2.6)
+            lw = logo.width() * lh / logo.height()
+        if not text and not lw:
+            return
+        x, y, bw, bh, gap = wm_layout(rw, rh, wm, (tw, th), (lw, lh))
+        x, y = rx + x, ry + y
+        pt.save()
+        pt.setOpacity(wm.get("opacity", 80) / 100.0)
+        if lw:
+            pt.drawPixmap(int(x), int(y + (bh - lh) / 2), int(lw), int(lh), logo)
+        if text:
+            col = QColor(wm.get("color", "#ffffff"))
+            light = col.lightness() > 128
+            sh = max(1, fs / 18)
+            ty = y + (bh - th) / 2 + fm.ascent()
+            pt.setPen(QColor(0, 0, 0, 110) if light else QColor(255, 255, 255, 110))
+            pt.drawText(int(x + lw + gap + sh), int(ty + sh), text)
+            pt.setPen(col)
+            pt.drawText(int(x + lw + gap), int(ty), text)
+        pt.restore()
+        self._wm_rect = (x, y, bw, bh)
+        if self.underMouse():
+            pen = pt.pen()
+            pen.setColor(QColor(255, 213, 74, 160))
+            pen.setStyle(Qt.DotLine)
+            pt.setPen(pen)
+            pt.setBrush(Qt.NoBrush)
+            pt.drawRect(int(x) - 3, int(y) - 3, int(bw) + 6, int(bh) + 6)
+
+    def on_wm(self, pos):
+        r = self._wm_rect
+        return bool(r and r[0] - 4 <= pos.x() <= r[0] + r[2] + 4 and r[1] - 4 <= pos.y() <= r[1] + r[3] + 4)
 
     real_size = None
 
@@ -1316,7 +1544,12 @@ class CropView(QWidget):
                 return i
         return None
 
+    wm_moved = Signal()
+
     def mousePressEvent(self, e):
+        if self.on_wm(e.position()):  # przesuwanie znaku wodnego
+            self._wm_drag = e.position()
+            return
         if not self.active:
             return
         self._corner = self.corner_at(e.position())
@@ -1324,7 +1557,17 @@ class CropView(QWidget):
 
     def mouseMoveEvent(self, e):
         pos = e.position()
+        if self._wm_drag is not None:
+            t = self.target()
+            if t:
+                self.wm["x"] = min(max((pos.x() - t[0]) / t[2], 0), 1)
+                self.wm["y"] = min(max((pos.y() - t[1]) / t[3], 0), 1)
+                self.update()
+            return
         if self._drag is None:
+            if self.on_wm(pos):
+                self.setCursor(Qt.SizeAllCursor)
+                return
             c = self.corner_at(pos)
             self.setCursor(Qt.SizeFDiagCursor if c in (0, 3) else Qt.SizeBDiagCursor if c in (1, 2)
                            else Qt.OpenHandCursor if self.active else Qt.ArrowCursor)
@@ -1363,6 +1606,9 @@ class CropView(QWidget):
         self.changed.emit()
 
     def mouseReleaseEvent(self, e):
+        if self._wm_drag is not None:
+            self._wm_drag = None
+            self.wm_moved.emit()
         self._drag = None
         self._corner = None
 
@@ -1441,34 +1687,82 @@ def load_font(size):
         return ImageFont.load_default()
 
 
-WM_POS = ["prawy dół", "lewy dół", "środek dół", "prawy góra"]
-WM_SIZE = ["mały", "średni", "duży"]
+WM_FONTS = [("Segoe UI", "segoeui.ttf", False), ("Segoe UI – pogrubiona", "segoeuib.ttf", True),
+            ("Arial", "arial.ttf", False), ("Arial – pogrubiona", "arialbd.ttf", True),
+            ("Calibri", "calibri.ttf", False), ("Georgia", "georgia.ttf", False),
+            ("Times New Roman", "times.ttf", False), ("Verdana", "verdana.ttf", False),
+            ("Impact", "impact.ttf", False), ("Consolas", "consola.ttf", False)]
+WM_PRESETS = [("prawy dół", 1, 1), ("lewy dół", 0, 1), ("środek dół", 0.5, 1), ("prawy góra", 1, 0),
+              ("lewy góra", 0, 0), ("środek", 0.5, 0.5)]
 
 
-def add_watermark(im, text, pos=0, size=1):
-    from PIL import ImageDraw
+def wm_font(idx, size):
+    from PIL import ImageFont
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    name = WM_FONTS[idx % len(WM_FONTS)][1]
+    for cand in (os.path.join(windir, "Fonts", name), name, "DejaVuSans.ttf"):
+        try:
+            return ImageFont.truetype(cand, size)
+        except Exception:
+            pass
+    return load_font(size)
+
+
+def wm_layout(W, H, wm, text_wh, logo_wh):
+    """Wspólne obliczenie położenia (dla podglądu i dla pliku). Zwraca x, y lewego górnego rogu."""
+    fs = max(8, wm["size"] / 100.0 * min(W, H))
+    gap = fs * 0.4 if (text_wh[0] and logo_wh[0]) else 0
+    bw = logo_wh[0] + gap + text_wh[0]
+    bh = max(logo_wh[1], text_wh[1])
+    m = fs * 0.7
+    x = wm["x"] * W - bw / 2
+    y = wm["y"] * H - bh / 2
+    x = min(max(x, m), max(m, W - bw - m))
+    y = min(max(y, m), max(m, H - bh - m))
+    return x, y, bw, bh, gap
+
+
+def add_watermark(im, wm):
+    from PIL import ImageDraw, ImageColor
     alpha = im.mode in ("RGBA", "LA")
     base = im.convert("RGBA")
     W, H = base.size
-    fs = max(10, int(min(W, H) * (0.028, 0.042, 0.062)[size]))
-    font = load_font(fs)
-    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    d = ImageDraw.Draw(layer)
-    x0, y0, x1, y1 = d.textbbox((0, 0), text, font=font)
-    tw, th = x1 - x0, y1 - y0
-    m = int(fs * 0.8)
-    if pos == 1:
-        x, y = m, H - th - m
-    elif pos == 2:
-        x, y = (W - tw) // 2, H - th - m
-    elif pos == 3:
-        x, y = W - tw - m, m
+    fs = max(8, int(wm["size"] / 100.0 * min(W, H)))
+    op = wm.get("opacity", 80) / 100.0
+    text = (wm.get("text") or "").strip()
+    font = wm_font(wm.get("font", 0), fs)
+    d0 = ImageDraw.Draw(base)
+    if text:
+        x0, y0, x1, y1 = d0.textbbox((0, 0), text, font=font)
+        tw, th = x1 - x0, y1 - y0
     else:
-        x, y = W - tw - m, H - th - m
-    x, y = x - x0, y - y0
-    sh = max(1, fs // 18)
-    d.text((x + sh, y + sh), text, font=font, fill=(0, 0, 0, 120))
-    d.text((x, y), text, font=font, fill=(255, 255, 255, 200))
+        x0 = y0 = tw = th = 0
+    logo = None
+    if wm.get("logo") and os.path.exists(wm["logo"]):
+        try:
+            logo = Image.open(wm["logo"]).convert("RGBA")
+            lh = int(fs * (1.5 if text else 2.6))
+            logo = logo.resize((max(1, int(logo.width * lh / logo.height)), lh), Image.LANCZOS)
+        except Exception:
+            logo = None
+    lw, lh = (logo.size if logo else (0, 0))
+    if not text and not logo:
+        return im
+    x, y, bw, bh, gap = wm_layout(W, H, wm, (tw, th), (lw, lh))
+    layer = Image.new("RGBA", base.size, (0, 0, 0, 0))
+    if logo:
+        la = logo.split()[3].point(lambda v: int(v * op))
+        logo.putalpha(la)
+        layer.alpha_composite(logo, (int(x), int(y + (bh - lh) / 2)))
+    if text:
+        d = ImageDraw.Draw(layer)
+        r, g, b = ImageColor.getrgb(wm.get("color", "#ffffff"))
+        tx, ty = x + lw + gap - x0, y + (bh - th) / 2 - y0
+        sh = max(1, fs // 18)
+        light = (r * 299 + g * 587 + b * 114) / 1000 > 128
+        shadow = (0, 0, 0) if light else (255, 255, 255)
+        d.text((tx + sh, ty + sh), text, font=font, fill=shadow + (int(110 * op),))
+        d.text((tx, ty), text, font=font, fill=(r, g, b, int(255 * op)))
     out = Image.alpha_composite(base, layer)
     return out if alpha else out.convert("RGB")
 
@@ -1590,22 +1884,57 @@ class ExportDialog(QDialog):
         opts.addWidget(self.strip)
         opts.addStretch(1)
         right.addLayout(opts)
+        W = win.st.wm
+        wbox = QWidget()
+        wbox.setObjectName("wmb")
+        wbox.setStyleSheet("QWidget#wmb{background:rgba(128,128,128,40);border-radius:6px;}")
+        wl = QVBoxLayout(wbox)
+        wl.setContentsMargins(10, 6, 10, 6)
         wmr = QHBoxLayout()
         self.wm = QCheckBox("Znak wodny:")
-        self.wm.setChecked(win.st.wm_on)
-        self.wm_text = QLineEdit(win.st.wm_text)
+        self.wm.setChecked(bool(W.get("on")))
+        self.wm_text = QLineEdit(W.get("text", ""))
         self.wm_text.setPlaceholderText("np. © Twoje imię 2026")
-        self.wm_pos = QComboBox()
-        self.wm_pos.addItems(WM_POS)
-        self.wm_pos.setCurrentIndex(win.st.wm_pos)
-        self.wm_size = QComboBox()
-        self.wm_size.addItems(WM_SIZE)
-        self.wm_size.setCurrentIndex(win.st.wm_size)
+        self.b_logo = QPushButton("Logo…")
+        self.b_logo.setToolTip("Plik PNG (najlepiej z przezroczystym tłem)")
+        self.b_logo_x = QPushButton("✕")
+        self.b_logo_x.setFixedWidth(28)
+        self.b_logo_x.setToolTip("Usuń logo")
         wmr.addWidget(self.wm)
         wmr.addWidget(self.wm_text, 1)
-        wmr.addWidget(self.wm_pos)
-        wmr.addWidget(self.wm_size)
-        right.addLayout(wmr)
+        wmr.addWidget(self.b_logo)
+        wmr.addWidget(self.b_logo_x)
+        wl.addLayout(wmr)
+        wmr2 = QHBoxLayout()
+        self.wm_font = QComboBox()
+        self.wm_font.addItems([f[0] for f in WM_FONTS])
+        self.wm_font.setCurrentIndex(W.get("font", 0) % len(WM_FONTS))
+        self.wm_color = QPushButton()
+        self.wm_color.setFixedWidth(36)
+        self.wm_color.setToolTip("Kolor napisu")
+        self.wm_op = QSlider(Qt.Horizontal)
+        self.wm_op.setRange(10, 100)
+        self.wm_op.setValue(int(W.get("opacity", 80)))
+        self.wm_op.setFixedWidth(90)
+        self.wm_sz = QSlider(Qt.Horizontal)
+        self.wm_sz.setRange(1, 15)
+        self.wm_sz.setValue(int(W.get("size", 4)))
+        self.wm_sz.setFixedWidth(90)
+        self.wm_where = QComboBox()
+        self.wm_where.addItems(["położenie…"] + [p[0] for p in WM_PRESETS])
+        for lab, wdg in (("Czcionka:", self.wm_font), ("Kolor:", self.wm_color), ("Krycie:", self.wm_op),
+                         ("Wielkość:", self.wm_sz), ("", self.wm_where)):
+            if lab:
+                wmr2.addWidget(QLabel(lab))
+            wmr2.addWidget(wdg)
+        wmr2.addStretch(1)
+        wl.addLayout(wmr2)
+        self.wm_hint = QLabel("Znak widać na podglądzie – możesz go przeciągnąć myszą w dowolne miejsce.")
+        self.wm_hint.setStyleSheet("color:#8a95a1;font-size:11px;")
+        wl.addWidget(self.wm_hint)
+        right.addWidget(wbox)
+        self.wm_widgets = (self.wm_text, self.b_logo, self.b_logo_x, self.wm_font, self.wm_color, self.wm_op,
+                           self.wm_sz, self.wm_where, self.wm_hint)
         dest = QHBoxLayout()
         dest.addWidget(QLabel("Zapisz do:"))
         self.dest = QLineEdit(win.st.export_dir or str(Path.home() / "Pictures" / "Eksport"))
@@ -1625,6 +1954,18 @@ class ExportDialog(QDialog):
         right.addLayout(bl)
         lay.addLayout(right, 1)
 
+        self.view.wm = win.st.wm
+        self.view.wm_moved.connect(self.wm_save)
+        self.wm.toggled.connect(self.wm_changed)
+        self.wm_text.textChanged.connect(self.wm_changed)
+        self.wm_font.currentIndexChanged.connect(self.wm_changed)
+        self.wm_op.valueChanged.connect(self.wm_changed)
+        self.wm_sz.valueChanged.connect(self.wm_changed)
+        self.wm_where.activated.connect(self.wm_preset)
+        self.wm_color.clicked.connect(self.wm_pick_color)
+        self.b_logo.clicked.connect(self.wm_pick_logo)
+        self.b_logo_x.clicked.connect(lambda: (self.win.st.wm.update(logo=""), self.wm_changed()))
+        self.wm_changed()
         self.fill_profiles()
         self.plist.currentRowChanged.connect(self.on_profile)
         self.b_prev.clicked.connect(lambda: self.go(-1))
@@ -1646,6 +1987,49 @@ class ExportDialog(QDialog):
         last = win.st.export_profile
         self.plist.setCurrentRow(names.index(last) if last in names else 0)
         self.show_photo()
+
+    # ----- znak wodny
+    def wm_changed(self, *_):
+        W = self.win.st.wm
+        W.update(on=self.wm.isChecked(), text=self.wm_text.text(), font=self.wm_font.currentIndex(),
+                 opacity=self.wm_op.value(), size=self.wm_sz.value())
+        for w in self.wm_widgets:
+            w.setEnabled(W["on"])
+        self.wm_color.setStyleSheet(f"background:{W.get('color', '#ffffff')};border:1px solid #888;border-radius:4px;")
+        self.b_logo.setText("Logo ✓" if W.get("logo") else "Logo…")
+        self.b_logo_x.setVisible(bool(W.get("logo")))
+        self.view.update()
+
+    def wm_save(self):
+        self.win.st.save()
+
+    def wm_preset(self, i):
+        if i > 0:
+            _n, x, y = WM_PRESETS[i - 1]
+            self.win.st.wm.update(x=x, y=y)
+            self.wm_where.setCurrentIndex(0)
+            self.view.update()
+
+    def wm_pick_color(self):
+        from PySide6.QtWidgets import QColorDialog
+        c = QColorDialog.getColor(QColor(self.win.st.wm.get("color", "#ffffff")), self, "Kolor znaku wodnego")
+        if c.isValid():
+            self.win.st.wm["color"] = c.name()
+            self.wm_changed()
+
+    def wm_pick_logo(self):
+        f, _ = QFileDialog.getOpenFileName(self, "Wybierz logo", str(Path.home()), "Obrazy (*.png *.jpg *.jpeg *.webp)")
+        if f:
+            d = CFG_DIR / "logo"
+            d.mkdir(parents=True, exist_ok=True)
+            dst = d / os.path.basename(f)
+            try:
+                if os.path.normcase(str(dst)) != os.path.normcase(f):
+                    shutil.copy2(f, dst)
+                self.win.st.wm["logo"] = str(dst)
+            except Exception as e:
+                QMessageBox.warning(self, APP_NAME, f"Nie udało się wczytać logo:\n{e}")
+            self.wm_changed()
 
     # ----- profile
     def fill_profiles(self):
@@ -1915,10 +2299,7 @@ class ExportDialog(QDialog):
             return
         self.win.st.export_dir = self.dest.text().strip()
         self.win.st.export_profile = prof["name"]
-        self.win.st.wm_on = self.wm.isChecked()
-        self.win.st.wm_text = self.wm_text.text()
-        self.win.st.wm_pos = self.wm_pos.currentIndex()
-        self.win.st.wm_size = self.wm_size.currentIndex()
+        self.wm_changed()
         self.win.st.save()
         dlg = QProgressDialog("Eksport…", "Przerwij", 0, len(self.photos), self)
         dlg.setWindowModality(Qt.WindowModal)
@@ -1997,9 +2378,9 @@ class ExportDialog(QDialog):
             from PIL import ImageFilter
             im = im.filter(ImageFilter.UnsharpMask(radius=0.8 if sh == 1 else 1.2,
                                                    percent=60 if sh == 1 else 110, threshold=2))
-        if self.wm.isChecked() and self.wm_text.text().strip():
-            im = add_watermark(im, self.wm_text.text().strip(), self.wm_pos.currentIndex(),
-                               self.wm_size.currentIndex())
+        W = self.win.st.wm
+        if W.get("on") and ((W.get("text") or "").strip() or W.get("logo")):
+            im = add_watermark(im, W)
         fmt = prof.get("fmt", "jpg")
         ext = {"jpg": ".jpg", "png": ".png", "webp": ".webp", "tif": ".tif"}[fmt]
         name = os.path.splitext(p.name)[0]
@@ -3097,9 +3478,9 @@ class EditorDialog(QDialog):
         self.b_redo.clicked.connect(self.do_redo)
         self.b_reset.clicked.connect(lambda: self.set_params({}))
         self.b_auto.clicked.connect(self.do_auto)
-        b_l.clicked.connect(lambda: self.change(rotate=(self.params.get("rotate", 0) - 90) % 360))
-        b_r.clicked.connect(lambda: self.change(rotate=(self.params.get("rotate", 0) + 90) % 360))
-        b_f.clicked.connect(lambda: self.change(flip=not self.params.get("flip", False)))
+        b_l.clicked.connect(lambda: self.turn(-90))
+        b_r.clicked.connect(lambda: self.turn(90))
+        b_f.clicked.connect(self.mirror)
         self.c_bw.toggled.connect(lambda v: self.change(bw=v))
         self.style_box.activated.connect(self.apply_style)
         b_save_style.clicked.connect(self.save_style)
@@ -3223,6 +3604,21 @@ class EditorDialog(QDialog):
         self.params[k] = v / scale if scale != 1 else int(v)
         self.show_val(k)
         self.changed()
+
+    def turn(self, deg):
+        """Obrót o 90° – zamazane obszary obracają się razem ze zdjęciem."""
+        areas = []
+        for a in self.params.get("areas", []):
+            if deg > 0:
+                areas.append({**a, "x": 1 - (a["y"] + a["h"]), "y": a["x"], "w": a["h"], "h": a["w"]})
+            else:
+                areas.append({**a, "x": a["y"], "y": 1 - (a["x"] + a["w"]), "w": a["h"], "h": a["w"]})
+        step = -deg if self.params.get("flip") else deg  # przy odbiciu kierunek obrotu się odwraca
+        self.change(rotate=(self.params.get("rotate", 0) + step) % 360, areas=areas)
+
+    def mirror(self):
+        areas = [{**a, "x": 1 - (a["x"] + a["w"])} for a in self.params.get("areas", [])]
+        self.change(flip=not self.params.get("flip", False), areas=areas)
 
     def pick_color(self, key):
         self.hsl_cur = key
@@ -3777,6 +4173,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{APP_NAME}  {app_version()}")
         self.resize(1400, 860)
         self.build_ui()
+        self.restore_window()
         QTimer.singleShot(50, self.start)
         QTimer.singleShot(4000, self.auto_check_update)
 
@@ -3804,6 +4201,7 @@ class MainWindow(QMainWindow):
 
     def set_rating(self, photos, r):
         for p in photos:
+            self.st.remember(p)
             if r:
                 self.st.ratings[p.path] = r
             else:
@@ -3815,6 +4213,7 @@ class MainWindow(QMainWindow):
 
     def set_edits(self, p, params):
         params = {k: v for k, v in (params or {}).items() if k in EDIT_DEFAULTS and v != EDIT_DEFAULTS[k]}
+        self.st.remember(p)
         if is_edited(params):
             self.st.edits[p.path] = params
         else:
@@ -3907,6 +4306,7 @@ class MainWindow(QMainWindow):
         menu.addAction("Urządzenia – nazwy…", self.edit_devices)
         menu.addAction("Czas pokazu slajdów…", self.edit_slide)
         menu.addAction("Odśwież (F5)", self.start)
+        menu.addAction("Wyczyść pamięć miniatur", self.clear_thumbs)
         menu.addSeparator()
         menu.addAction("Sprawdź aktualizacje…", lambda: self.updater.check(manual=True))
         a_au = QAction("Sprawdzaj aktualizacje przy starcie", self, checkable=True, checked=self.st.auto_update)
@@ -3981,11 +4381,12 @@ class MainWindow(QMainWindow):
         self.info_panel = InfoPanel()
         self.info_panel.setVisible(self.st.show_info)
         split = QSplitter()
+        self.split = split
         split.addWidget(self.tree)
         split.addWidget(right)
         split.addWidget(self.info_panel)
         split.setStretchFactor(1, 1)
-        split.setSizes([300, 1000, 300])
+        split.setSizes(self.st.window.get("panele") or [300, 1000, 300])
         central = QWidget()
         cl = QVBoxLayout(central)
         cl.setContentsMargins(0, 0, 0, 0)
@@ -4097,6 +4498,8 @@ class MainWindow(QMainWindow):
                 p.event_date = day or None
                 p.event_dir = "@" + day
                 p.event = day
+                if self.st.places.get(p.event_dir):
+                    p.place = self.st.places[p.event_dir]
         order = {r: i for i, r in enumerate(self.st.roots)}
         photos.sort(key=lambda p: (order.get(p.root, 99), p.path))
         seen = set()
@@ -4106,13 +4509,48 @@ class MainWindow(QMainWindow):
             seen.add(k)
         photos.sort(key=lambda p: (p.taken or "9999", p.name))
         self.photos = photos
+        relinked = self.relink(photos)
         self.rebuild_hay()
         self.fill_devices()
         self.refresh()
         n_rep = sum(1 for p in photos if p.repeat)
         self.statusBar().showMessage(f"Wczytano {len(photos)} plików z {len(self.st.roots)} folder(ów)"
-                                     + (f", powtórzeń ukrytych: {n_rep}" if n_rep and self.st.hide_repeats else ""),
-                                     10000)
+                                     + (f", powtórzeń ukrytych: {n_rep}" if n_rep and self.st.hide_repeats else "")
+                                     + (f", odnaleziono przeniesione: {relinked}" if relinked else ""), 10000)
+
+    def relink(self, photos):
+        """Oceny/ulubione/edycje plików przeniesionych lub przemianowanych w Eksploratorze
+        przenosi na nowe miejsce (po nazwie, rozmiarze i dacie zdjęcia)."""
+        st = self.st
+        by_path = {p.path: p for p in photos}
+        for p in photos:  # odciski dla danych zapisanych wcześniej
+            if p.path not in st.fp and (p.path in st.ratings or p.path in st.edits or p.path in st.favorites):
+                st.remember(p)
+        keys = (set(st.ratings) | set(st.edits) | set(st.favorites)) - set(by_path)
+        if not keys:
+            return 0
+        idx = {}
+        for p in photos:
+            idx.setdefault((p.name.lower(), p.size), []).append(p)
+        used = set(st.ratings) | set(st.edits) | set(st.favorites)
+        n = 0
+        for k in keys:
+            fp = st.fp.get(k)
+            if not fp:
+                continue
+            cands = [c for c in idx.get((fp[0], fp[1]), []) if c.path not in used]
+            if len(cands) > 1:
+                cands = [c for c in cands if (c.taken or "")[:19] == fp[2]] or cands[:1]
+            if len(cands) != 1:
+                continue
+            new = cands[0].path
+            self.remap(k, new)
+            st.fp[new] = st.fp.pop(k)
+            used.add(new)
+            n += 1
+        if n:
+            st.save()
+        return n
 
     def rebuild_hay(self):
         dm = self.st.devices
@@ -4282,6 +4720,7 @@ class MainWindow(QMainWindow):
     def toggle_fav(self, photos):
         add = any(p.path not in self.st.favorites for p in photos)
         for p in photos:
+            self.st.remember(p)
             (self.st.favorites.add if add else self.st.favorites.discard)(p.path)
         self.st.save()
         self.model.layoutChanged.emit()
@@ -4461,8 +4900,42 @@ class MainWindow(QMainWindow):
             m.addAction("Dopisz / zmień miejsce…", lambda: self.rename_event(val, ps[0]))
             m.addAction("Pokaż w folderze", lambda: open_file(val))
         else:
+            if val.startswith("@"):
+                m.addAction("Dopisz / zmień miejsce…", lambda: self.set_place(val, ps))
             m.addAction("Pokaż folder pierwszego zdjęcia", lambda: show_in_folder(ps[0].path))
         m.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def clear_thumbs(self):
+        try:
+            n = sum(f.stat().st_size for f in THUMB_DIR.glob("*.jpg"))
+        except Exception:
+            n = 0
+        if QMessageBox.question(self, APP_NAME, f"Usunąć zapamiętane miniatury ({human_size(n)})?\n"
+                                "To tylko pamięć podręczna programu – zdjęcia nie są ruszane. "
+                                "Miniatury zrobią się od nowa przy przeglądaniu.") != QMessageBox.Yes:
+            return
+        shutil.rmtree(THUMB_DIR, ignore_errors=True)
+        self.model.cache.clear()
+        self.model.order.clear()
+        self.model.layoutChanged.emit()
+
+    def set_place(self, key, ps):
+        cur = self.st.places.get(key, "")
+        place, ok = QInputDialog.getText(self, "Miejsce", f"Gdzie zrobiono zdjęcia z dnia {key[1:]}?\n"
+                                         "(zapisane w programie – pliki zostają na swoim miejscu)", text=cur)
+        if not ok:
+            return
+        place = place.strip()
+        if place:
+            self.st.places[key] = place
+        else:
+            self.st.places.pop(key, None)
+        for p in self.photos:
+            if p.event_dir == key:
+                p.place = place
+        self.st.save()
+        self.rebuild_hay()
+        self.refresh()
 
     def rename_event(self, event_dir, p0):
         place, ok = QInputDialog.getText(self, "Miejsce",
@@ -4547,8 +5020,22 @@ class MainWindow(QMainWindow):
             f"Wersja {VERSION}"))
 
     def closeEvent(self, e):
+        try:
+            self.st.window = {"geom": bytes(self.saveGeometry().toBase64()).decode("ascii"),
+                              "panele": self.split.sizes()}
+        except Exception:
+            pass
         self.st.save()
         super().closeEvent(e)
+
+    def restore_window(self):
+        g = self.st.window.get("geom")
+        if g:
+            from PySide6.QtCore import QByteArray
+            try:
+                self.restoreGeometry(QByteArray.fromBase64(g.encode("ascii")))
+            except Exception:
+                pass
 
 
 def make_icon():
