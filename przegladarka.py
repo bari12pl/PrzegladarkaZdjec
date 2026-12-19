@@ -23,7 +23,7 @@ except Exception:
     exifread = None
 
 from PySide6.QtCore import (Qt, QAbstractListModel, QModelIndex, QSize, QObject, Signal, QUrl,
-                            QRunnable, QThreadPool, QThread, QTimer, QPoint)
+                            QRunnable, QThreadPool, QThread, QTimer, QPoint, QEvent)
 from PySide6.QtGui import (QImage, QPixmap, QPainter, QColor, QFont, QIcon, QKeySequence,
                            QShortcut, QAction, QPolygon)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QSplitter, QTreeWidget,
@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.10"
+VERSION = "4.11"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -4630,6 +4630,16 @@ class MainWindow(QMainWindow):
         self.grid.setContextMenuPolicy(Qt.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self.grid_menu)
         self.apply_thumb_size(self.st.thumb)
+        # przeciągnij i upuść: foldery → dodaj do programu, zdjęcia/filmy → otwórz w podglądzie
+        self.drop_hint = QLabel(self.grid.viewport())
+        self.drop_hint.setAlignment(Qt.AlignCenter)
+        self.drop_hint.setWordWrap(True)
+        self.drop_hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.drop_hint.hide()
+        self.setAcceptDrops(True)
+        for wdg in (self.grid, self.grid.viewport(), self.tree, self.tree.viewport()):
+            wdg.setAcceptDrops(True)
+            wdg.installEventFilter(self)
 
         right = QWidget()
         rl = QVBoxLayout(right)
@@ -4742,7 +4752,8 @@ class MainWindow(QMainWindow):
                 self.st.roots.insert(0, guess)
                 self.st.save()
             elif not self.edit_folders(first=True):
-                self.statusBar().showMessage("Kliknij „📁 Foldery…” i dodaj folder ze zdjęciami.")
+                self.statusBar().showMessage("Kliknij „📁 Foldery…” albo przeciągnij do okna folder ze zdjęciami.")
+                self.show_drop_hint(False)
                 return
         missing = [r for r in self.st.roots if not os.path.isdir(r)]
         self.statusBar().showMessage("Wczytuję zdjęcia… (pierwszy raz może to potrwać kilka minut)")
@@ -4998,6 +5009,129 @@ class MainWindow(QMainWindow):
         self.model.set_items(items)
         self.grid.scrollToTop()
         self.update_info_panel()
+        self.show_drop_hint(False)
+
+
+    # ---------- przeciągnij i upuść
+    DROP_HINT = ("📁  Przeciągnij tu folder ze zdjęciami albo kliknij „📁 Foldery…”.\n\n"
+                 "Folder zostanie dodany do programu na stałe.\n"
+                 "Pojedyncze zdjęcia, RAW-y i filmy otworzą się od razu w podglądzie.")
+
+    def eventFilter(self, obj, ev):
+        t = ev.type()
+        if t in (QEvent.DragEnter, QEvent.DragMove) and ev.mimeData().hasUrls():
+            ev.acceptProposedAction()
+            if t == QEvent.DragEnter:
+                self.show_drop_hint(True)
+            return True
+        if t == QEvent.DragLeave:
+            self.show_drop_hint(False)
+            return True
+        if t == QEvent.Drop:
+            self.dropEvent(ev)
+            return True
+        if t == QEvent.Resize and obj is self.grid.viewport():
+            self.drop_hint.setGeometry(0, 0, obj.width(), obj.height())
+        return super().eventFilter(obj, ev)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+            self.show_drop_hint(True)
+
+    def dragMoveEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.acceptProposedAction()
+
+    def dragLeaveEvent(self, e):
+        self.show_drop_hint(False)
+
+    def dropEvent(self, e):
+        self.show_drop_hint(False)
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if paths:
+            e.acceptProposedAction()
+            QTimer.singleShot(0, lambda: self.handle_dropped(paths))
+
+    def show_drop_hint(self, dragging=False):
+        vp = self.grid.viewport()
+        self.drop_hint.setGeometry(0, 0, vp.width(), vp.height())
+        if dragging:
+            self.drop_hint.setText("⤓  Upuść tutaj\n\nfolder → dodam go do programu\nzdjęcia / filmy → otworzę w podglądzie")
+            self.drop_hint.setStyleSheet("color:#cfe9d4;font-size:16px;background:rgba(31,60,40,200);"
+                                         "border:2px dashed #3fb950;border-radius:8px;")
+            self.drop_hint.show()
+        else:
+            self.drop_hint.setText(self.DROP_HINT)
+            self.drop_hint.setStyleSheet("color:#8a95a1;font-size:14px;background:transparent;border:0;")
+            self.drop_hint.setVisible(self.model.rowCount() == 0)
+        self.drop_hint.raise_()
+
+    def handle_dropped(self, paths):
+        media = IMG_EXT | RAW_EXT | VID_EXT
+        dirs = [os.path.normpath(p) for p in paths if os.path.isdir(p)]
+        files = [os.path.normpath(p) for p in paths
+                 if os.path.isfile(p) and os.path.splitext(p)[1].lower() in media]
+        skipped = len(paths) - len(dirs) - len(files)
+        if dirs:
+            self.add_dropped_folders(dirs)
+        if files:
+            self.open_files(files)
+        if skipped and not dirs and not files:
+            self.statusBar().showMessage("To nie są zdjęcia ani filmy – przeciągnij folder, zdjęcia, RAW-y lub filmy.",
+                                         8000)
+
+    def add_dropped_folders(self, dirs):
+        def inside(d, root):
+            d, root = os.path.normcase(d), os.path.normcase(os.path.normpath(root))
+            return d == root or d.startswith(root.rstrip("\\/") + os.sep)
+        new = [d for d in dirs if not any(inside(d, r) for r in self.st.roots)]
+        known = [d for d in dirs if d not in new]
+        if known and not new:  # folder już jest w programie – pokaż go
+            d = os.path.normcase(known[0])
+            it = self.tree.topLevelItem(0)
+            found = None
+            stack = [self.tree.topLevelItem(i) for i in range(self.tree.topLevelItemCount())]
+            while stack and not found:
+                it = stack.pop()
+                data = it.data(0, ROLE_KEY)
+                if data and data[1] and isinstance(data[1], str) and os.path.normcase(data[1]) == d:
+                    found = it
+                stack += [it.child(i) for i in range(it.childCount())]
+            if found:
+                self.tree.setCurrentItem(found)
+                self.tree.scrollToItem(found)
+            else:
+                self.search.setText(os.path.basename(known[0]))
+            self.statusBar().showMessage(f"Folder „{os.path.basename(known[0])}” jest już w programie – pokazuję go.",
+                                         8000)
+            return
+        names = "\n".join("• " + d for d in new)
+        if QMessageBox.question(self, APP_NAME, "Dodać do programu na stałe?\n\n" + names +
+                                "\n\nZdjęcia nie zostaną skopiowane ani przeniesione – program będzie je "
+                                "tylko pokazywał z tego miejsca. Folder możesz później usunąć w „📁 Foldery…”.") \
+                != QMessageBox.Yes:
+            return
+        self.st.roots += new
+        self.st.save()
+        self.statusBar().showMessage("Dodano: " + ", ".join(os.path.basename(d) for d in new) + " – wczytuję…")
+        self.start()
+
+    def open_files(self, files):
+        by_path = {os.path.normcase(p.path): p for p in self.photos}
+        items = []
+        for f in files:
+            p = by_path.get(os.path.normcase(f))
+            if p is None:
+                p = describe(os.path.dirname(f), f)
+            items.append(p)
+        v = Viewer(self, items, 0)
+        v.exec()
+        self.model.layoutChanged.emit()
+        outside = [f for f in files if os.path.normcase(f) not in by_path]
+        if outside:
+            self.statusBar().showMessage("Te pliki nie są w folderach programu – żeby mieć je na stałe, "
+                                         "przeciągnij do okna cały folder.", 10000)
 
     # ---------- działania
     def open_viewer(self, row, slideshow=False):
