@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.12"
+VERSION = "4.13"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -1332,13 +1332,25 @@ PROFILES = [
      "desc": "Dowolny kadr w pełnej rozdzielczości. Wybierz proporcje albo „Dowolne” i ciągnij za rogi ramki."},
     {"name": "Konwersja formatu", "key": "konwersja", "w": 0, "h": 0, "mode": "full", "q": 95,
      "desc": "Zmiana formatu bez zmiany rozmiaru, np. RAW → JPG, JPG → PNG, HEIC → JPG. Wybierz format niżej."},
+    {"name": "Do dalszej obróbki (TIFF 16 bit)", "key": "obrobka", "w": 0, "h": 0, "mode": "full", "fmt": "tif",
+     "bits": 16, "space": "prophoto", "q": 95,
+     "desc": "Pełna rozdzielczość, TIFF 16 bit w ProPhoto RGB – najwięcej odcieni i kolorów do obróbki w innym "
+             "programie (Photoshop, Lightroom, Affinity). Nie do internetu."},
+    {"name": "Do druku – profesjonalnie", "key": "druk_pro", "w": 0, "h": 0, "mode": "full", "fmt": "tif",
+     "bits": 16, "space": "adobe", "q": 95, "dpi": 300,
+     "desc": "Pełna rozdzielczość, TIFF 16 bit, Adobe RGB, 300 dpi – dla drukarni i dobrych drukarek. "
+             "Zwykły fotolab (np. w markecie) zwykle chce JPG w sRGB – wtedy użyj profilu „Wydruk”."},
+    {"name": "Archiwum HDR (TIFF 32 bit)", "key": "archiwum_32", "w": 0, "h": 0, "mode": "full", "fmt": "tif",
+     "bits": 32, "space": "prophoto", "q": 95,
+     "desc": "TIFF 32 bit (liczby zmiennoprzecinkowe, światło liniowe), jak w Photoshopie – do HDR, panoram i "
+             "składania zdjęć. Bardzo duże pliki."},
     {"name": "Zmniejszenie", "key": "zmniejszone", "w": 3000, "h": 3000, "mode": "fit", "q": 90,
      "desc": "Zmniejsza zdjęcia do podanego dłuższego boku, bez przycinania."},
 ]
 RATIOS = [("Wg rozmiaru", "size"), ("Dowolne", "free"), ("Jak oryginał", "orig"), ("1:1", "1:1"), ("3:2", "3:2"),
           ("4:3", "4:3"), ("16:9", "16:9"), ("4:5", "4:5"), ("5:4", "5:4"), ("9:16", "9:16"), ("2:1", "2:1")]
 FORMATS = [("JPG", "jpg"), ("PNG (bez strat)", "png"), ("WEBP", "webp"), ("TIFF (bez strat)", "tif")]
-EDIT_KEYS = ("w", "h", "mode", "ratio", "fmt", "q", "sharpen")
+EDIT_KEYS = ("w", "h", "mode", "ratio", "fmt", "q", "sharpen", "bits", "space")
 
 
 def open_full(p):
@@ -1767,6 +1779,210 @@ def add_watermark(im, wm):
     return out if alpha else out.convert("RGB")
 
 
+# ---------------------------------------------------------------- profesjonalny zapis: bity i przestrzenie kolorów
+SPACES = [("sRGB (internet, telefony)", "srgb"), ("Adobe RGB (druk)", "adobe"), ("ProPhoto RGB (archiwum, obróbka)", "prophoto")]
+BITS = [("8 bit", 8), ("16 bit", 16), ("32 bit (float)", 32)]
+_SPACE_DEF = {  # chromatyczności (x, y) R, G, B, biel; krzywa
+    "srgb": ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), (0.3127, 0.3290), "srgb"),
+    "adobe": ((0.64, 0.33), (0.21, 0.71), (0.15, 0.06), (0.3127, 0.3290), 563 / 256),
+    "prophoto": ((0.7347, 0.2653), (0.1596, 0.8404), (0.0366, 0.0001), (0.3457, 0.3585), 1.8),
+}
+import numpy as np  # noqa: E402
+_D50 = np.array([0.9642, 1.0, 0.8249])
+
+
+def _xyz(xy):
+    x, y = xy
+    return np.array([x / y, 1.0, (1 - x - y) / y])
+
+
+def _rgb2xyz(space):
+    r, g, b, w, _ = _SPACE_DEF[space]
+    P = np.stack([_xyz(r), _xyz(g), _xyz(b)], axis=1)
+    S = np.linalg.solve(P, _xyz(w))
+    return P * S
+
+
+def _bradford(src_w, dst_w):
+    B = np.array([[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]])
+    s, d = B @ src_w, B @ dst_w
+    return np.linalg.inv(B) @ np.diag(d / s) @ B
+
+
+def _to_d50(space):
+    w = _xyz(_SPACE_DEF[space][3])
+    return _bradford(w, _D50) @ _rgb2xyz(space)
+
+
+def srgb_to_linear(a):
+    return np.where(a <= 0.04045, a / 12.92, ((np.maximum(a, 0) + 0.055) / 1.055) ** 2.4).astype(np.float32)
+
+
+def linear_to_space(lin, space):
+    """Liniowe sRGB -> kodowanie docelowej przestrzeni (zakres 0..1)."""
+    if space != "srgb":
+        M = np.linalg.inv(_to_d50(space)) @ _to_d50("srgb")
+        lin = np.clip(np.einsum("ij,hwj->hwi", M.astype(np.float32), lin), 0, None)
+    trc = _SPACE_DEF[space][4]
+    if trc == "srgb":
+        return np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055).astype(np.float32)
+    return np.power(lin, 1 / trc).astype(np.float32)
+
+
+def convert_space(a, space, linear_out=False):
+    """a: obraz zakodowany w sRGB (float). Zwraca obraz w wybranej przestrzeni (lub liniowy dla 32 bit)."""
+    lin = srgb_to_linear(np.clip(a, 0, None))
+    if linear_out:
+        if space != "srgb":
+            M = np.linalg.inv(_to_d50(space)) @ _to_d50("srgb")
+            lin = np.einsum("ij,hwj->hwi", M.astype(np.float32), lin)
+        return np.clip(lin, 0, None).astype(np.float32)
+    if space == "srgb":
+        return np.clip(a, 0, 1).astype(np.float32)
+    return linear_to_space(lin, space)
+
+
+_ICC_CACHE = {}
+
+
+def icc_profile(space, linear=False):
+    """Profil ICC (v2, macierz + krzywa) do wbudowania w plik."""
+    key = (space, linear)
+    if key in _ICC_CACHE:
+        return _ICC_CACHE[key]
+    if space == "srgb" and not linear:
+        from PIL import ImageCms
+        data = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        _ICC_CACHE[key] = data
+        return data
+    import struct
+    names = {"srgb": "sRGB", "adobe": "Adobe RGB (1998) compatible", "prophoto": "ProPhoto RGB"}
+    desc = names[space] + (" (linear)" if linear else "") + " - Przegladarka zdjec"
+
+    def s15(v):
+        return struct.pack(">i", int(round(v * 65536)))
+
+    def xyz_tag(v):
+        return b"XYZ " + b"\0" * 4 + b"".join(s15(c) for c in v)
+
+    def desc_tag(t):
+        tb = t.encode("ascii", "replace") + b"\0"
+        return (b"desc" + b"\0" * 4 + struct.pack(">I", len(tb)) + tb + b"\0" * 4 + b"\0" * 4 + b"\0" * 2 + b"\0"
+                + b"\0" * 67)
+
+    def text_tag(t):
+        return b"text" + b"\0" * 4 + t.encode("ascii", "replace") + b"\0"
+
+    def curv(g):
+        if g == "srgb":  # tablica krzywej sRGB
+            xs = np.linspace(0, 1, 1024)
+            ys = np.where(xs <= 0.04045, xs / 12.92, ((xs + 0.055) / 1.055) ** 2.4)
+            return b"curv" + b"\0" * 4 + struct.pack(">I", 1024) + b"".join(
+                struct.pack(">H", int(round(y * 65535))) for y in ys)
+        return b"curv" + b"\0" * 4 + struct.pack(">I", 1) + struct.pack(">H", int(round(g * 256)))
+
+    M = _to_d50(space)
+    trc = 1.0 if linear else _SPACE_DEF[space][4]
+    c = curv(trc)
+    tags = [(b"desc", desc_tag(desc)), (b"cprt", text_tag("No copyright, use freely")),
+            (b"wtpt", xyz_tag(_D50)), (b"rXYZ", xyz_tag(M[:, 0])), (b"gXYZ", xyz_tag(M[:, 1])),
+            (b"bXYZ", xyz_tag(M[:, 2])), (b"rTRC", c), (b"gTRC", c), (b"bTRC", c)]
+    off = 128 + 4 + 12 * len(tags)
+    table, blob, seen = b"", b"", {}
+    for sig, data in tags:
+        if data in seen:  # wspólne krzywe
+            o, l = seen[data]
+        else:
+            while (off + len(blob)) % 4:
+                blob += b"\0"
+            o, l = off + len(blob), len(data)
+            seen[data] = (o, l)
+            blob += data
+        table += sig + struct.pack(">II", o, l)
+    body = struct.pack(">I", len(tags)) + table + blob
+    while len(body) % 4:
+        body += b"\0"
+    size = 128 + len(body)
+    hdr = (struct.pack(">I", size) + b"none" + struct.pack(">I", 0x02100000) + b"mntrRGB XYZ "
+           + struct.pack(">6H", 2026, 1, 1, 0, 0, 0) + b"acsp" + b"MSFT" + b"\0" * 4 + b"none" + b"none"
+           + b"\0" * 8 + b"\0" * 4 + s15(0.9642) + s15(1.0) + s15(0.8249) + b"none" + b"\0" * 44)
+    data = hdr + body
+    _ICC_CACHE[key] = data
+    return data
+
+
+def quantize(a, bits, dither=True):
+    """float 0..1 -> uint8/uint16 z ditheringiem (bez „schodków” na niebie)."""
+    mx = 255 if bits == 8 else 65535
+    x = np.clip(a, 0, 1) * mx
+    if dither and bits == 8:
+        h, w = x.shape[:2]
+        rng = np.random.default_rng(12345)
+        noise = (rng.random((h, w, 1), dtype=np.float32) - rng.random((h, w, 1), dtype=np.float32))
+        x = x + noise
+    return np.clip(x + 0.5, 0, mx).astype(np.uint8 if bits == 8 else np.uint16)
+
+
+def _png_with_icc(png_bytes, icc):
+    """Wstawia profil ICC (chunk iCCP) do PNG zapisanego przez OpenCV."""
+    import zlib, struct
+    data = b"ICC\0\0" + zlib.compress(icc)
+    chunk = struct.pack(">I", len(data)) + b"iCCP" + data + struct.pack(">I", zlib.crc32(b"iCCP" + data) & 0xFFFFFFFF)
+    i = png_bytes.index(b"IHDR") - 4
+    ihdr_end = i + 4 + 4 + 13 + 4
+    return png_bytes[:ihdr_end] + chunk + png_bytes[ihdr_end:]
+
+
+def save_pro(out, a, alpha, fmt, bits, space, q=92, dpi=None, exif=None):
+    """Zapis obrazu float (zakodowanego w sRGB) w wybranym formacie, głębi i przestrzeni kolorów."""
+    if fmt in ("jpg", "webp"):
+        bits = 8
+    if fmt == "png" and bits == 32:
+        bits = 16
+    linear = bits == 32
+    img = convert_space(a, space, linear_out=linear)
+    icc = icc_profile(space, linear)
+    kw = {"icc_profile": icc}
+    if dpi:
+        kw["dpi"] = (dpi, dpi)
+    if exif:
+        kw["exif"] = exif
+    if bits == 8:
+        u = quantize(img, 8)
+        if alpha is not None and fmt in ("png", "webp", "tif"):
+            u = np.dstack([u, quantize(alpha[..., None], 8, dither=False)])
+        im = Image.fromarray(u)
+        if fmt == "jpg":
+            im.convert("RGB").save(out, "JPEG", quality=q, optimize=True, progressive=True,
+                                   subsampling=0 if q >= 90 else 2, **kw)
+        elif fmt == "webp":
+            im.save(out, "WEBP", quality=q, method=6, **kw)
+        elif fmt == "png":
+            im.save(out, "PNG", compress_level=6, **kw)
+        else:
+            im.save(out, "TIFF", compression="tiff_adobe_deflate", **kw)
+        return
+    if fmt == "png":  # 16 bit
+        u = quantize(img, 16)[..., ::-1]
+        if alpha is not None:
+            u = np.dstack([u, quantize(alpha[..., None], 16)])
+        ok, buf = cv2.imencode(".png", u, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        if not ok:
+            raise IOError("Nie udało się zapisać PNG 16 bit")
+        with open(out, "wb") as f:
+            f.write(_png_with_icc(buf.tobytes(), icc))
+        return
+    import tifffile
+    data = quantize(img, 16) if bits == 16 else img.astype(np.float32)
+    if alpha is not None:
+        data = np.dstack([data, quantize(alpha[..., None], 16) if bits == 16 else alpha[..., None].astype(np.float32)])
+    extra = [(34675, 7, len(icc), icc, True)]
+    res = {"resolution": (dpi, dpi), "resolutionunit": "INCH"} if dpi else {}
+    tifffile.imwrite(out, data, photometric="rgb", compression="zlib", predictor=(bits == 16),
+                     extrasamples=["unassalpha"] if alpha is not None else None,
+                     extratags=extra, software="Przegladarka zdjec", **res)
+
+
 class ExportDialog(QDialog):
     loaded = Signal(int, QImage)
 
@@ -1873,6 +2089,22 @@ class ExportDialog(QDialog):
         r2.addStretch(1)
         r2.addWidget(self.b_def)
         g.addLayout(r2)
+        r3 = QHBoxLayout()
+        self.bits_lab = QLabel("Głębia:")
+        self.bits = QComboBox()
+        self.bits.addItems([n for n, _ in BITS])
+        self.bits.setToolTip("8 bit – zwykłe zdjęcia. 16 bit – do dalszej obróbki i druku (więcej odcieni, bez "
+                             "„schodków”). 32 bit – HDR i panoramy (tylko TIFF).")
+        self.space = QComboBox()
+        self.space.addItems([n for n, _ in SPACES])
+        self.space.setToolTip("sRGB – internet, telefony, większość drukarni. Adobe RGB – profesjonalny druk. "
+                              "ProPhoto RGB – archiwum i obróbka (najszersza gama, używaj z 16 bit).")
+        r3.addWidget(self.bits_lab)
+        r3.addWidget(self.bits)
+        r3.addWidget(QLabel("  Kolory:"))
+        r3.addWidget(self.space)
+        r3.addStretch(1)
+        g.addLayout(r3)
         self.note = QLabel()
         self.note.setStyleSheet("color:#666;font-size:11px;")
         g.addWidget(self.note)
@@ -1977,7 +2209,7 @@ class ExportDialog(QDialog):
         self.b_go.clicked.connect(self.run)
         cancel.clicked.connect(self.close)
         self.loaded.connect(self.on_loaded)
-        for wdg in (self.mode, self.ratio, self.fmt, self.sharp):
+        for wdg in (self.mode, self.ratio, self.fmt, self.sharp, self.bits, self.space):
             wdg.currentIndexChanged.connect(self.ui_changed)
         self.q.valueChanged.connect(self.ui_changed)
         self.size_timer = QTimer(self, singleShot=True, interval=250)  # ramka zmienia się w trakcie pisania
@@ -2066,6 +2298,8 @@ class ExportDialog(QDialog):
         self.fmt.setCurrentIndex([v for _, v in FORMATS].index(p.get("fmt", "jpg")))
         self.q.setValue(int(p.get("q", 90)))
         self.sharp.setCurrentIndex(int(p.get("sharpen", 0)))
+        self.bits.setCurrentIndex([v for _, v in BITS].index(int(p.get("bits", 8))))
+        self.space.setCurrentIndex([v for _, v in SPACES].index(p.get("space", "srgb")))
         self._loading_ui = False
         self.update_ui()
         self.apply_crop()
@@ -2085,16 +2319,35 @@ class ExportDialog(QDialog):
         lossy = p.get("fmt", "jpg") in ("jpg", "webp")
         for w in (self.q, self.q_lab, self.qt_lab):
             w.setVisible(lossy)
+        for w in (self.bits, self.bits_lab):
+            w.setVisible(not lossy)
+        m = self.bits.model()
+        m.item(2).setEnabled(p.get("fmt") == "tif")  # 32 bit tylko w TIFF
         self.q_lab.setText(str(self.q.value()))
         bits = []
         if crop and not (p.get("w") and p.get("h")):
             bits.append("Rozmiar pusty = pełna rozdzielczość kadru.")
         if crop and p.get("ratio", "size") != "size" and p.get("w") and p.get("h"):
             bits.append("Proporcje inne niż rozmiar: zdjęcie zmieści się w podanym rozmiarze.")
+        fmt, nb, sp = p.get("fmt", "jpg"), int(p.get("bits", 8)), p.get("space", "srgb")
+        key = p.get("key", "")
         if lossy:
-            bits.append("Jakość 90–92 to najlepszy kompromis dla Facebooka (i tak kompresuje pliki).")
-        if p.get("fmt") == "png":
+            if key.startswith(("fb_", "ig_")):
+                bits.append("Jakość 90–92 to najlepszy kompromis dla Facebooka i Instagrama (i tak kompresują pliki).")
+            elif key == "do_wyslania":
+                bits.append("Jakość 80–85: mały plik, nadal dobrze wygląda na telefonie.")
+            else:
+                bits.append("Jakość 90–95: bez widocznej straty. 100: największe pliki, praktycznie ta sama jakość.")
+        if fmt == "png" and nb == 8:
             bits.append("PNG: duże pliki, ale bez strat – dobre dla grafik z tekstem.")
+        if fmt in ("png", "tif") and nb >= 16:
+            bits.append(f"{nb} bit: dużo więcej odcieni – do obróbki i druku. Duże pliki.")
+        if nb == 32:
+            bits.append("32 bit zapisuje światło liniowo – otwieraj w Photoshopie/Affinity/programach HDR.")
+        if sp == "prophoto" and nb == 8:
+            bits.append("⚠ ProPhoto w 8 bitach może dawać „schodki” – wybierz 16 bit.")
+        if sp != "srgb" and (key.startswith(("fb_", "ig_")) or key in ("do_wyslania", "tapeta")):
+            bits.append("⚠ Do internetu i na telefon używaj sRGB – inaczej kolory wyjdą wyblakłe.")
         self.note.setText("  ".join(bits))
         self.b_def.setVisible(p["name"] in self.win.st.profile_overrides and not p.get("custom"))
 
@@ -2111,14 +2364,19 @@ class ExportDialog(QDialog):
         new = {"mode": ["crop", "fit", "full"][self.mode.currentIndex()],
                "ratio": RATIOS[self.ratio.currentIndex()][1], "w": max(0, min(w, 20000)),
                "h": max(0, min(h, 20000)), "fmt": FORMATS[self.fmt.currentIndex()][1],
-               "q": self.q.value(), "sharpen": self.sharp.currentIndex()}
+               "q": self.q.value(), "sharpen": self.sharp.currentIndex(),
+               "bits": BITS[self.bits.currentIndex()][1], "space": SPACES[self.space.currentIndex()][1]}
+        if new["fmt"] in ("jpg", "webp"):
+            new["bits"] = 8
+        elif new["fmt"] == "png" and new["bits"] == 32:
+            new["bits"] = 16
         if new["mode"] == "fit" and not new["w"]:
             new["w"] = 2048
         if p.get("custom"):
             p.update(new)
         else:
             base = next(x for x in PROFILES if x["name"] == p["name"])
-            base_full = {"fmt": "jpg", "sharpen": 0, "ratio": "size", **base}
+            base_full = {"fmt": "jpg", "sharpen": 0, "ratio": "size", "bits": 8, "space": "srgb", **base}
             diff = {k: v for k, v in new.items() if base_full.get(k) != v}
             if diff:
                 self.win.st.profile_overrides[p["name"]] = diff
@@ -2337,24 +2595,54 @@ class ExportDialog(QDialog):
             open_file(str(dest))
 
     def export_one(self, i, p, prof, dest):
+        """Cały eksport w liczbach zmiennoprzecinkowych (float) – bez gubienia odcieni po drodze;
+        na 8 bitów (z ditheringiem) zamieniane dopiero przy zapisie."""
         params = self.win.st.edits.get(p.path)
-        if params:
-            if p.kind == "raw" and rawpy is not None:
-                a = raw_base(p.path, half=False)
-            else:
-                a = pil_to_float(open_full(p))
-            im = float_to_pil(apply_edits(a, params))
-            del a
+        alpha = None
+        if p.kind == "raw" and rawpy is not None:
+            a = raw_base(p.path, half=False)
         else:
-            im = open_full(p)
-        W, H = im.size
+            im0 = open_full(p)
+            if im0.mode == "RGBA" and not params:
+                alpha = np.asarray(im0.getchannel("A"), dtype=np.float32) / 255.0
+            a = pil_to_float(im0)
+            del im0
+        if params:
+            a = apply_edits(a, params)
+        H, W = a.shape[:2]
+
+        def crop(x, y, w, h):
+            nonlocal a, alpha, W, H
+            x0, y0 = int(round(x)), int(round(y))
+            x1, y1 = min(W, x0 + max(1, int(round(w)))), min(H, y0 + max(1, int(round(h))))
+            a = a[y0:y1, x0:x1]
+            if alpha is not None:
+                alpha = alpha[y0:y1, x0:x1]
+            H, W = a.shape[:2]
+
+        def resize(tw, th):
+            nonlocal a, alpha, W, H
+            tw, th = max(1, int(tw)), max(1, int(th))
+            if (tw, th) == (W, H):
+                return
+            # Lanczos z antyaliasingiem (jak w Photoshopie) – osobno każdy kanał w pełnej precyzji
+            chans = [np.asarray(Image.fromarray(np.ascontiguousarray(a[..., c])).resize((tw, th), Image.LANCZOS))
+                     for c in range(3)]
+            a = np.dstack(chans).astype(np.float32)
+            if alpha is not None:
+                alpha = np.asarray(Image.fromarray(alpha).resize((tw, th), Image.LANCZOS), dtype=np.float32)
+            H, W = a.shape[:2]
+
+        def fit_into(mw, mh):  # jak PIL.thumbnail: tylko zmniejsza
+            sc = min(mw / W, mh / H, 1.0)
+            if sc < 1.0:
+                resize(round(W * sc), round(H * sc))
+
         pv = self.previews.get(i)
         if p.kind == "raw" and pv is not None:  # podgląd RAW mógł mieć inne proporcje niż pełny obraz
             pa = pv.width() / pv.height()
             if abs(W / H - pa) > 0.02:
-                x, y, w, h = crop_box(W, H, pa, [0.5, 0.5, 1.0])
-                im = im.crop((round(x), round(y), round(x + w), round(y + h)))
-                W, H = im.size
+                crop(*crop_box(W, H, pa, [0.5, 0.5, 1.0]))
         mode = prof["mode"]
         if mode == "crop":
             c = self.crops.get((i, prof["name"]))
@@ -2362,30 +2650,35 @@ class ExportDialog(QDialog):
                 a0 = ratio_value(prof.get("ratio", "size"), prof, W, H)
                 rot = bool(prof.get("rot") and a0 and abs(a0 - 1) > 0.01 and (H > W) != (a0 < 1))
                 c = [0.5, 0.5, 1.0, rot, 1.0]
-            a = ratio_value(prof.get("ratio", "size"), prof, W, H)
-            if a is not None and c[3]:
-                a = 1 / a
-            x, y, w, h = crop_box(W, H, a, c)
-            im = im.crop((round(x), round(y), round(x + w), round(y + h)))
+            ar = ratio_value(prof.get("ratio", "size"), prof, W, H)
+            if ar is not None and c[3]:
+                ar = 1 / ar
+            crop(*crop_box(W, H, ar, c))
             tw, th = prof.get("w") or 0, prof.get("h") or 0
             if tw and th:
                 if c[3]:
                     tw, th = th, tw
                 if prof.get("ratio", "size") == "size":
-                    im = im.resize((tw, th), Image.LANCZOS)
+                    resize(tw, th)
+                elif prof.get("ratio") == "free":
+                    fit_into(max(tw, th), max(tw, th))
                 else:
-                    im.thumbnail((max(tw, th), max(tw, th)) if prof.get("ratio") == "free" else (tw, th), Image.LANCZOS)
+                    fit_into(tw, th)
         elif mode == "fit":
             side = prof.get("w") or 2048
-            im.thumbnail((side, side), Image.LANCZOS)
+            fit_into(side, side)
         sh = int(prof.get("sharpen", 0))
         if sh and mode != "full":
-            from PIL import ImageFilter
-            im = im.filter(ImageFilter.UnsharpMask(radius=0.8 if sh == 1 else 1.2,
-                                                   percent=60 if sh == 1 else 110, threshold=2))
-        W = self.win.st.wm
-        if W.get("on") and ((W.get("text") or "").strip() or W.get("logo")):
-            im = add_watermark(im, W)
+            sigma, amount = (0.8, 0.6) if sh == 1 else (1.2, 1.1)
+            blur = cv2.GaussianBlur(a, (0, 0), sigma) if cv2 is not None else a
+            d = a - blur
+            d[np.abs(d) < 2 / 255.0] = 0  # próg – bez wyostrzania szumu
+            a = a + amount * d
+        wm = self.win.st.wm
+        if wm.get("on") and ((wm.get("text") or "").strip() or wm.get("logo")):
+            layer = np.asarray(add_watermark(Image.new("RGBA", (W, H), (0, 0, 0, 0)), wm), dtype=np.float32) / 255.0
+            al = layer[..., 3:4]
+            a = a * (1 - al) + layer[..., :3] * al
         fmt = prof.get("fmt", "jpg")
         ext = {"jpg": ".jpg", "png": ".png", "webp": ".webp", "tif": ".tif"}[fmt]
         name = os.path.splitext(p.name)[0]
@@ -2396,27 +2689,18 @@ class ExportDialog(QDialog):
         while out.exists():
             out = dest / f"{name}_{suffix}_{n}{ext}"
             n += 1
-        kw = {}
-        if prof.get("dpi"):
-            kw["dpi"] = (prof["dpi"], prof["dpi"])
+        exif = None
         if not self.strip.isChecked() and p.kind == "img" and fmt in ("jpg", "webp", "png", "tif"):
             try:
                 with Image.open(p.path) as src:
                     ex = src.getexif()
                     ex[0x0112] = 1
-                    kw["exif"] = ex.tobytes()
+                    exif = ex.tobytes()
             except Exception:
-                pass
-        q = int(prof.get("q", 90))
-        if fmt == "jpg":
-            im = im.convert("RGB")
-            im.save(out, "JPEG", quality=q, optimize=True, progressive=True, subsampling=0 if q >= 90 else 2, **kw)
-        elif fmt == "webp":
-            im.save(out, "WEBP", quality=q, method=6, **kw)
-        elif fmt == "png":
-            im.save(out, "PNG", optimize=True, **kw)
-        else:
-            im.save(out, "TIFF", compression="tiff_lzw", **kw)
+                exif = None
+        save_pro(out, a, alpha, fmt, int(prof.get("bits", 8)), prof.get("space", "srgb"),
+                 q=int(prof.get("q", 90)), dpi=prof.get("dpi"), exif=exif)
+        del a
         return out.stat().st_size
 
 
@@ -5117,7 +5401,7 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("To nie są zdjęcia ani filmy – przeciągnij folder, zdjęcia, RAW-y lub filmy.",
                                          8000)
 
-    def add_dropped_folders(self, dirs):
+    def add_dropped_folders(self, dirs, ask=True):
         def inside(d, root):
             d, root = os.path.normcase(d), os.path.normcase(os.path.normpath(root))
             return d == root or d.startswith(root.rstrip("\\/") + os.sep)
@@ -5143,7 +5427,7 @@ class MainWindow(QMainWindow):
                                          8000)
             return
         names = "\n".join("• " + d for d in new)
-        if QMessageBox.question(self, APP_NAME, "Dodać do programu na stałe?\n\n" + names +
+        if ask and QMessageBox.question(self, APP_NAME, "Dodać do programu na stałe?\n\n" + names +
                                 "\n\nZdjęcia nie zostaną skopiowane ani przeniesione – program będzie je "
                                 "tylko pokazywał z tego miejsca. Folder możesz później usunąć w „📁 Foldery…”.") \
                 != QMessageBox.Yes:
@@ -5166,8 +5450,11 @@ class MainWindow(QMainWindow):
         self.model.layoutChanged.emit()
         outside = [f for f in files if os.path.normcase(f) not in by_path]
         if outside:
-            self.statusBar().showMessage("Te pliki nie są w folderach programu – żeby mieć je na stałe, "
-                                         "przeciągnij do okna cały folder.", 10000)
+            dirs = sorted({os.path.dirname(f) for f in outside})
+            if QMessageBox.question(self, APP_NAME, "Te zdjęcia nie są w folderach programu.\n\n"
+                                    "Dodać ich folder do programu na stałe?\n\n" + "\n".join("• " + d for d in dirs) +
+                                    "\n\nNic nie zostanie skopiowane ani przeniesione.") == QMessageBox.Yes:
+                self.add_dropped_folders(dirs, ask=False)
 
     # ---------- działania
     def open_viewer(self, row, slideshow=False):

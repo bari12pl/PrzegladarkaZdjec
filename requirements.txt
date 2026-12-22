@@ -5,3 +5,4 @@ rawpy==0.28.0
 opencv-python-headless==5.1.0.95
 pillow-heif==1.9.0
 exifread==3.5.1
+tifffile==2026.12.12
