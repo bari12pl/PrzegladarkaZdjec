@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.13"
+VERSION = "4.14"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -1815,7 +1815,10 @@ def _to_d50(space):
 
 
 def srgb_to_linear(a):
-    return np.where(a <= 0.04045, a / 12.92, ((np.maximum(a, 0) + 0.055) / 1.055) ** 2.4).astype(np.float32)
+    """Krzywa sRGB -> światło liniowe; działa też poza 0..1 (kolory spoza sRGB i światła ponad bielą)."""
+    ax = np.abs(a)
+    y = np.where(ax <= 0.04045, ax / 12.92, ((ax + 0.055) / 1.055) ** 2.4)
+    return (np.sign(a) * y).astype(np.float32)
 
 
 def linear_to_space(lin, space):
@@ -1831,7 +1834,7 @@ def linear_to_space(lin, space):
 
 def convert_space(a, space, linear_out=False):
     """a: obraz zakodowany w sRGB (float). Zwraca obraz w wybranej przestrzeni (lub liniowy dla 32 bit)."""
-    lin = srgb_to_linear(np.clip(a, 0, None))
+    lin = srgb_to_linear(a)
     if linear_out:
         if space != "srgb":
             M = np.linalg.inv(_to_d50(space)) @ _to_d50("srgb")
@@ -2608,7 +2611,7 @@ class ExportDialog(QDialog):
             a = pil_to_float(im0)
             del im0
         if params:
-            a = apply_edits(a, params)
+            a = apply_edits(a, params, clip=False)
         H, W = a.shape[:2]
 
         def crop(x, y, w, h):
@@ -2933,7 +2936,10 @@ EDIT_DEFAULTS = {"exposure": 0.0, "contrast": 0, "highlights": 0, "shadows": 0, 
                  "sharpen": 0, "noise": 0, "vignette": 0, "straighten": 0.0, "rotate": 0, "flip": False,
                  "bw": False, "lut": "", "lut_strength": 100,
                  "grad_ev": 0.0, "grad_pos": 40, "grad_soft": 30, "grad_angle": 0, "grad_temp": 0, "grad_sat": 0,
-                 "areas": [], "crop": None}
+                 "areas": [], "crop": None,
+                 "curve_rgb": None, "curve_r": None, "curve_g": None, "curve_b": None,
+                 "cg_sh_h": 0, "cg_sh_s": 0, "cg_mid_h": 0, "cg_mid_s": 0, "cg_hi_h": 0, "cg_hi_s": 0,
+                 "cg_bal": 0}
 HSL_COLORS = [("red", "Czerwony", 0, "#e5484d"), ("orange", "Pomarańczowy", 30, "#f08c2e"),
               ("yellow", "Żółty", 58, "#e9c62f"), ("green", "Zielony", 115, "#3fae5a"),
               ("aqua", "Turkusowy", 180, "#2fb5b5"), ("blue", "Niebieski", 222, "#3b78e7"),
@@ -2992,11 +2998,29 @@ def float_to_pil(a):
     return Image.fromarray((np.clip(a, 0, 1) * 255 + 0.5).astype(np.uint8))
 
 
+def _enc709(x):
+    """Krzywa BT.709 (jak przy zwykłym wywołaniu RAW), rozszerzona poza 0..1 – nic nie jest obcinane."""
+    ax = np.abs(x)
+    y = np.where(ax < 0.018, 4.5 * ax, 1.099 * np.power(ax, 0.45) - 0.099)
+    return (np.sign(x) * y).astype(np.float32)
+
+
 def raw_base(path, half=True):
-    """RAW wywołany do edycji (16 bit, bez automatycznego rozjaśniania)."""
+    """RAW w pełnej precyzji: liniowo, w szerokiej gamie (ProPhoto), bez obcinania świateł.
+    Jasność dobrana jak w zwykłym wywołaniu (1% najjaśniejszych pikseli = biel), ale to, co jaśniejsze,
+    zostaje zapisane powyżej 1.0 – suwaki „Światła” i „Biele” mogą to odzyskać.
+    Wynik: sRGB z rozszerzonym zakresem (wartości < 0 = kolory spoza sRGB, > 1 = światła)."""
     with rawpy.imread(path) as r:
-        rgb = r.postprocess(half_size=half, use_camera_wb=True, output_bps=16)
-    return rgb.astype(np.float32) / 65535.0
+        lin = r.postprocess(half_size=half, use_camera_wb=True, output_bps=16, gamma=(1, 1),
+                            no_auto_bright=True, output_color=rawpy.ColorSpace.ProPhoto)
+    lin = lin.astype(np.float32) * np.float32(1 / 65535.0)
+    M = (np.linalg.inv(_to_d50("srgb")) @ _to_d50("prophoto")).astype(np.float32)
+    lin = lin @ M.T
+    smp = np.clip(lin[::4, ::4].reshape(-1, 3), 0, None)
+    white = min(1.0, max(float(np.percentile(smp[:, c], 99.0)) for c in range(3)))  # jak w zwykłym wywołaniu
+    if white > 1e-6:
+        lin *= np.float32(1.0 / white)
+    return _enc709(lin)
 
 
 _LUT_CACHE = {}
@@ -3090,14 +3114,102 @@ def parse_xmp(path):
             out["tint"] = int(max(-100, min(100, ti)))
     if (get("ConvertToGrayscale") or "").lower() == "true":
         out["bw"] = True
+    # krzywe tonalne (punkty 0–255) i color grading / dzielone tonowanie
+    for src, dst in (("ToneCurvePV2012", "curve_rgb"), ("ToneCurvePV2012Red", "curve_r"),
+                     ("ToneCurvePV2012Green", "curve_g"), ("ToneCurvePV2012Blue", "curve_b")):
+        m = re.search(r"<crs:%s>\s*<rdf:Seq>(.*?)</rdf:Seq>" % src, txt, re.S)
+        if m:
+            pts = []
+            for li in re.findall(r"<rdf:li>([^<]*)</rdf:li>", m.group(1)):
+                try:
+                    x, y = (float(v) for v in li.split(","))
+                    pts.append([round(x / 255, 4), round(y / 255, 4)])
+                except ValueError:
+                    pass
+            if len(pts) >= 2 and not is_identity_curve(pts):
+                out[dst] = pts
+    for src, dst in (("SplitToningShadowHue", "cg_sh_h"), ("SplitToningShadowSaturation", "cg_sh_s"),
+                     ("SplitToningHighlightHue", "cg_hi_h"), ("SplitToningHighlightSaturation", "cg_hi_s"),
+                     ("ColorGradeMidtoneHue", "cg_mid_h"), ("ColorGradeMidtoneSat", "cg_mid_s"),
+                     ("SplitToningBalance", "cg_bal")):
+        v = num(src)
+        if v:
+            out[dst] = int(round(v))
     for k in list(out):
-        if k != "exposure":
-            lo = 0 if k in ("sharpen", "noise") else -100
-            out[k] = max(lo, min(100, out[k]))
+        if k == "exposure" or k.startswith("curve_") or k.endswith("_h") or k == "bw":
+            continue
+        lo = 0 if k in ("sharpen", "noise") or (k.startswith("cg_") and k.endswith("_s")) else -100
+        out[k] = max(lo, min(100, out[k]))
     out["exposure"] = max(-3.0, min(3.0, out.get("exposure", 0.0)))
     if not out or all(v in (0, 0.0) for v in out.values()):
         raise ValueError("W tym pliku nie ma ustawień, które program potrafi przenieść.")
     return out
+
+
+_CURVE_CACHE = {}
+
+
+def curve_lut(points, n=1024):
+    """Gładka krzywa przez punkty (monotoniczny spline, jak w Lightroomie) -> tablica n wartości dla 0..1."""
+    key = (tuple(tuple(p) for p in points), n)
+    if key in _CURVE_CACHE:
+        return _CURVE_CACHE[key]
+    pts = sorted((float(x), float(y)) for x, y in points)
+    xs = np.array([p[0] for p in pts])
+    ys = np.array([p[1] for p in pts])
+    xs, idx = np.unique(xs, return_index=True)
+    ys = ys[idx]
+    t = np.linspace(0, 1, n)
+    if len(xs) < 2:
+        out = t.copy()
+    else:
+        h = np.diff(xs)
+        d = np.diff(ys) / h
+        m = np.zeros_like(xs)
+        m[0], m[-1] = d[0], d[-1]
+        for i in range(1, len(xs) - 1):
+            if d[i - 1] * d[i] <= 0:
+                m[i] = 0
+            else:
+                w1, w2 = 2 * h[i] + h[i - 1], h[i] + 2 * h[i - 1]
+                m[i] = (w1 + w2) / (w1 / d[i - 1] + w2 / d[i])
+        out = np.empty_like(t)
+        lo, hi = t <= xs[0], t >= xs[-1]
+        out[lo], out[hi] = ys[0], ys[-1]
+        mid = ~(lo | hi)
+        k = np.clip(np.searchsorted(xs, t[mid]) - 1, 0, len(xs) - 2)
+        hk = h[k]
+        s_ = (t[mid] - xs[k]) / hk
+        h00, h10 = 2 * s_ ** 3 - 3 * s_ ** 2 + 1, s_ ** 3 - 2 * s_ ** 2 + s_
+        h01, h11 = -2 * s_ ** 3 + 3 * s_ ** 2, s_ ** 3 - s_ ** 2
+        out[mid] = h00 * ys[k] + h10 * hk * m[k] + h01 * ys[k + 1] + h11 * hk * m[k + 1]
+    out = out.astype(np.float32)
+    _CURVE_CACHE[key] = out
+    return out
+
+
+def apply_curve(x, points):
+    """Krzywa na kanale; poza 0..1 przedłużona liniowo (światła powyżej bieli nie są obcinane)."""
+    lut = curve_lut(points)
+    n = len(lut)
+    y = np.interp(x, np.linspace(0, 1, n, dtype=np.float32), lut).astype(np.float32)
+    s0 = (lut[1] - lut[0]) * (n - 1)
+    s1 = (lut[-1] - lut[-2]) * (n - 1)
+    y = np.where(x < 0, lut[0] + s0 * x, y)
+    return np.where(x > 1, lut[-1] + s1 * (x - 1), y).astype(np.float32)
+
+
+def is_identity_curve(points):
+    return not points or all(abs(float(x) - float(y)) < 1e-4 for x, y in points)
+
+
+def hue_chroma(hdeg):
+    """Kierunek koloru o danym odcieniu, bez zmiany jasności (do color gradingu)."""
+    h = (hdeg % 360) / 60.0
+    c = np.array([abs(h - 3) - 1, 2 - abs(h - 2), 2 - abs(h - 4)], np.float32)
+    c = np.clip(c, 0, 1)
+    c -= 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    return c / max(float(np.abs(c).max()), 1e-6)
 
 
 def _smooth(e0, e1, x):
@@ -3105,8 +3217,9 @@ def _smooth(e0, e1, x):
     return t * t * (3 - 2 * t)
 
 
-def apply_edits(a, p, full_res_side=None):
-    """a: obraz float32 RGB 0..1 (H, W, 3). Zwraca nowy obraz."""
+def apply_edits(a, p, full_res_side=None, clip=True):
+    """a: obraz float32 RGB (H, W, 3), zwykle 0..1 – z RAW-ów także poza tym zakresem (pełna precyzja).
+    clip=False: wynik bez obcinania do 0..1 (eksport 32 bit / szerokie przestrzenie kolorów)."""
     if not is_edited(p):
         return a
     P = {**EDIT_DEFAULTS, **p}
@@ -3130,12 +3243,12 @@ def apply_edits(a, p, full_res_side=None):
     # --- balans bieli i ekspozycja (w przestrzeni liniowej)
     t, ti = P["temp"] / 100.0, P["tint"] / 100.0
     if t or ti or P["exposure"]:
-        lin = np.square(np.clip(a, 0, None))  # przybliżenie przestrzeni liniowej (szybkie)
+        lin = a * np.abs(a)  # przybliżenie przestrzeni liniowej (szybkie), zachowuje kolory spoza sRGB
         if t or ti:
             lin *= np.array([1 + 0.30 * t, 1 - 0.25 * ti, 1 - 0.30 * t], np.float32)
         if P["exposure"]:
             lin *= np.float32(2.0 ** float(P["exposure"]))
-        a = np.sqrt(lin)
+        a = np.sign(lin) * np.sqrt(np.abs(lin))
         del lin
     # --- usuwanie mgły
     d = P["dehaze"] / 100.0
@@ -3153,8 +3266,13 @@ def apply_edits(a, p, full_res_side=None):
     L1 = L.copy()
     if P["shadows"]:
         L1 = L1 + P["shadows"] / 100.0 * 0.7 * (1 - _smooth(0.0, 0.55, L1)) * np.clip(L1, 0, 1) * (1 - np.clip(L1, 0, 1)) * 2
-    if P["highlights"]:
+    if P["highlights"] > 0:
         L1 = L1 + P["highlights"] / 100.0 * 0.6 * _smooth(0.45, 1.0, L1) * np.clip(L1, 0, 1.2) * np.clip(1.25 - L1, 0, 1)
+    elif P["highlights"] < 0:
+        # odzyskiwanie świateł: miękkie „ściśnięcie” wszystkiego powyżej 0.6 – także tego, co było ponad bielą
+        hl = -P["highlights"] / 100.0
+        over = np.clip(L1 - 0.6, 0, None)
+        L1 = L1 - over + over / (1 + hl * 2.2 * over)
     if P["whites"] or P["blacks"]:
         b0 = -P["blacks"] / 100.0 * 0.08
         w0 = 1 - P["whites"] / 100.0 * 0.10
@@ -3171,6 +3289,12 @@ def apply_edits(a, p, full_res_side=None):
         gain = L1 / L0
         dark = L < 0.02
         a = np.where(dark[..., None], a + (L1 - L)[..., None], a * gain[..., None])
+    # --- krzywa tonalna (ogólna, potem osobno R, G, B)
+    if not is_identity_curve(P["curve_rgb"]):
+        a = apply_curve(a, P["curve_rgb"])
+    for ci, ck in enumerate(("curve_r", "curve_g", "curve_b")):
+        if not is_identity_curve(P[ck]):
+            a[..., ci] = apply_curve(a[..., ci], P[ck])
     # --- kolor
     g = (0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2])[..., None]
     if P["bw"]:
@@ -3183,7 +3307,8 @@ def apply_edits(a, p, full_res_side=None):
             a = g + (a - g) * (sat + vib * 0.9 * (1 - cur))
     # --- osobne kolory (HSL)
     if not P["bw"] and cv2 is not None and any(P.get(f"hsl_{c[0]}_{x}", 0) for c in HSL_COLORS for x in "hsl"):
-        hsv = cv2.cvtColor(np.clip(a, 0, 1).astype(np.float32), cv2.COLOR_RGB2HSV)
+        a_in = np.clip(a, 0, 1).astype(np.float32)
+        hsv = cv2.cvtColor(a_in, cv2.COLOR_RGB2HSV)
         H, S, V = hsv[..., 0], hsv[..., 1], hsv[..., 2]
         sat_w = np.clip(S * 3, 0, 1)
         dh = np.zeros_like(H)
@@ -3202,7 +3327,19 @@ def apply_edits(a, p, full_res_side=None):
         hsv[..., 0] = (H + dh) % 360
         hsv[..., 1] = np.clip(S * (1 + ds), 0, 1)
         hsv[..., 2] = np.clip(V * (1 + dv), 0, 1.2)
-        a = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB)
+        a = a + (cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB) - a_in)
+    # --- color grading (cienie / półtony / światła)
+    if not P["bw"] and (P["cg_sh_s"] or P["cg_mid_s"] or P["cg_hi_s"]):
+        Lg = np.clip(0.2126 * a[..., 0] + 0.7152 * a[..., 1] + 0.0722 * a[..., 2], 0, 1)
+        center = np.float32(0.5 - 0.25 * P["cg_bal"] / 100.0)
+        ws = 1 - _smooth(0.0, center, Lg)
+        wh = _smooth(center, 1.0, Lg)
+        wm = 1 - ws - wh
+        off = np.zeros_like(a)
+        for wgt, hk, sk in ((ws, "cg_sh_h", "cg_sh_s"), (wm, "cg_mid_h", "cg_mid_s"), (wh, "cg_hi_h", "cg_hi_s")):
+            if P[sk]:
+                off += wgt[..., None] * (P[sk] / 100.0 * 0.16) * hue_chroma(P[hk])
+        a = a + off
     # --- filtr połówkowy
     if P["grad_ev"] or P["grad_temp"] or P["grad_sat"]:
         m = grad_mask(h, w, P)[..., None]
@@ -3217,18 +3354,20 @@ def apply_edits(a, p, full_res_side=None):
     # --- styl LUT
     if P["lut"] and os.path.exists(P["lut"]):
         try:
-            a = apply_lut(np.clip(a, 0, 1), P["lut"], P["lut_strength"])
+            a_in = np.clip(a, 0, 1)
+            a = a + (apply_lut(a_in, P["lut"], P["lut_strength"]) - a_in)
         except Exception:
             pass
     # --- szum i ostrość
     if P["noise"] and cv2 is not None:
         n = P["noise"] / 100.0
-        ycc = cv2.cvtColor(np.clip(a, 0, 1).astype(np.float32), cv2.COLOR_RGB2YCrCb)
+        a_in = np.clip(a, 0, 1).astype(np.float32)
+        ycc = cv2.cvtColor(a_in, cv2.COLOR_RGB2YCrCb)
         sig = max(1.0, 3 * n * max(k, 0.3) * 4)
         ycc[..., 1] = cv2.GaussianBlur(ycc[..., 1], (0, 0), sig)
         ycc[..., 2] = cv2.GaussianBlur(ycc[..., 2], (0, 0), sig)
         ycc[..., 0] = cv2.bilateralFilter(ycc[..., 0], 0, 0.02 + 0.10 * n, max(1.0, 3 * n * max(k, 0.3) * 2))
-        a = cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB)
+        a = a + (cv2.cvtColor(ycc, cv2.COLOR_YCrCb2RGB) - a_in)
     if P["sharpen"] and cv2 is not None:
         sg = max(0.6, 1.0 * max(k, 0.5))
         bl = cv2.GaussianBlur(a, (0, 0), sg)
@@ -3238,7 +3377,7 @@ def apply_edits(a, p, full_res_side=None):
         yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
         rr = np.sqrt(((xx - w / 2) / (w / 2)) ** 2 + ((yy - h / 2) / (h / 2)) ** 2) / 1.4142135
         a = a * (1 + P["vignette"] / 100.0 * 0.85 * _smooth(0.35, 1.0, rr))[..., None]
-    a = np.clip(a, 0, 1)
+    a = np.clip(a, 0, 1) if clip else a.astype(np.float32)
     # --- zamazane obszary (twarze, tablice…)
     for ar in P.get("areas") or []:
         a = blur_area(a, ar)
@@ -3418,6 +3557,217 @@ class Histogram(QWidget):
         pt.setPen(QColor(255, 255, 255, 230) if self.clip_on else QColor(255, 255, 255, 60))
         pt.setBrush(col if lit else QColor(70, 76, 84))
         pt.drawPolygon(poly)
+
+
+class CurveWidget(QWidget):
+    """Krzywa tonalna jak w Lightroomie: klik dodaje punkt, przeciąganie przesuwa,
+    prawy przycisk / podwójny klik na punkcie usuwa go, podwójny klik w puste miejsce – prosta linia."""
+    changed = Signal(str, object)
+    COLORS = {"curve_rgb": "#e3e7eb", "curve_r": "#ff6b6b", "curve_g": "#5fd47a", "curve_b": "#6f9bff"}
+
+    def __init__(self):
+        super().__init__()
+        self.setMinimumHeight(220)
+        self.setMouseTracking(True)
+        self.key = "curve_rgb"
+        self.curves = {k: None for k in self.COLORS}
+        self.drag = None
+        self.hist = None
+
+    def set_curves(self, params):
+        for k in self.COLORS:
+            v = params.get(k)
+            self.curves[k] = [list(p) for p in v] if v else None
+        self.update()
+
+    def pts(self):
+        return self.curves[self.key] or [[0.0, 0.0], [1.0, 1.0]]
+
+    def _rect(self):
+        m = 8
+        side = min(self.width() - 2 * m, self.height() - 2 * m)
+        return m + (self.width() - 2 * m - side) / 2, m, side
+
+    def to_px(self, x, y):
+        ox, oy, sd = self._rect()
+        return ox + x * sd, oy + (1 - y) * sd
+
+    def to_val(self, px, py):
+        ox, oy, sd = self._rect()
+        return min(1, max(0, (px - ox) / sd)), min(1, max(0, 1 - (py - oy) / sd))
+
+    def hit(self, pos):
+        for i, (x, y) in enumerate(self.pts()):
+            px, py = self.to_px(x, y)
+            if abs(px - pos.x()) < 9 and abs(py - pos.y()) < 9:
+                return i
+        return None
+
+    def emit_curve(self):
+        pts = sorted(self.pts())
+        self.curves[self.key] = None if is_identity_curve(pts) else [[round(x, 4), round(y, 4)] for x, y in pts]
+        self.changed.emit(self.key, self.curves[self.key])
+        self.update()
+
+    def mousePressEvent(self, e):
+        i = self.hit(e.position())
+        pts = [list(p) for p in self.pts()]
+        if e.button() == Qt.RightButton:
+            if i is not None and 0 < i < len(pts) - 1:
+                del pts[i]
+                self.curves[self.key] = pts
+                self.emit_curve()
+            return
+        if i is None:
+            x, y = self.to_val(e.position().x(), e.position().y())
+            if any(abs(x - px) < 0.03 for px, _ in pts):
+                return
+            pts.append([x, float(np.interp(x, np.linspace(0, 1, 1024), curve_lut(pts)))])
+            pts.sort()
+            i = next(k for k, p in enumerate(pts) if p[0] == x)
+        self.curves[self.key] = pts
+        self.drag = i
+        self.update()
+
+    def mouseMoveEvent(self, e):
+        if self.drag is None:
+            self.setCursor(Qt.PointingHandCursor if self.hit(e.position()) is not None else Qt.CrossCursor)
+            return
+        pts = [list(p) for p in self.pts()]
+        x, y = self.to_val(e.position().x(), e.position().y())
+        i = self.drag
+        lo = pts[i - 1][0] + 0.01 if i > 0 else 0.0
+        hi = pts[i + 1][0] - 0.01 if i < len(pts) - 1 else 1.0
+        pts[i] = [min(hi, max(lo, x)), y]
+        self.curves[self.key] = pts
+        self.emit_curve()
+
+    def mouseReleaseEvent(self, e):
+        self.drag = None
+
+    def mouseDoubleClickEvent(self, e):
+        i = self.hit(e.position())
+        pts = [list(p) for p in self.pts()]
+        if i is not None and 0 < i < len(pts) - 1:
+            del pts[i]
+            self.curves[self.key] = pts
+        elif i is None:
+            self.curves[self.key] = None
+        self.drag = None
+        self.emit_curve()
+
+    def paintEvent(self, e):
+        pt = QPainter(self)
+        pt.setRenderHint(QPainter.Antialiasing)
+        ox, oy, sd = self._rect()
+        pt.fillRect(int(ox), int(oy), int(sd), int(sd), QColor("#15181c"))
+        pt.setPen(QColor(255, 255, 255, 25))
+        for q in (0.25, 0.5, 0.75):
+            pt.drawLine(int(ox + q * sd), int(oy), int(ox + q * sd), int(oy + sd))
+            pt.drawLine(int(ox), int(oy + q * sd), int(ox + sd), int(oy + q * sd))
+        pt.setPen(QColor(255, 255, 255, 45))
+        pt.drawLine(int(ox), int(oy + sd), int(ox + sd), int(oy))
+        from PySide6.QtGui import QPainterPath, QPen
+        for k, col in self.COLORS.items():  # inne kanały blado w tle
+            if k == self.key or not self.curves[k]:
+                continue
+            self._draw(pt, self.curves[k], QColor(col), 70, 1.2)
+        self._draw(pt, self.pts(), QColor(self.COLORS[self.key]), 255, 2.0)
+        pt.setPen(QPen(QColor("#ffffff"), 1.5))
+        for x, y in self.pts():
+            px, py = self.to_px(x, y)
+            pt.setBrush(QColor(self.COLORS[self.key]))
+            pt.drawEllipse(int(px - 5), int(py - 5), 10, 10)
+
+    def _draw(self, pt, pts, col, alpha, width):
+        from PySide6.QtGui import QPainterPath, QPen
+        lut = curve_lut(pts, 256)
+        path = QPainterPath()
+        for i, y in enumerate(lut):
+            px, py = self.to_px(i / 255, min(1, max(0, float(y))))
+            path.lineTo(px, py) if i else path.moveTo(px, py)
+        col.setAlpha(alpha)
+        pt.setPen(QPen(col, width))
+        pt.setBrush(Qt.NoBrush)
+        pt.drawPath(path)
+
+
+class ColorWheel(QWidget):
+    """Koło kolorów do color gradingu: kierunek = odcień, odległość od środka = siła.
+    Podwójny klik – wyzerowanie."""
+    changed = Signal(int, int)
+
+    def __init__(self, title):
+        super().__init__()
+        self.title = title
+        self.h, self.s = 0, 0
+        self.setFixedSize(124, 142)
+        self.setCursor(Qt.CrossCursor)
+        self.setToolTip(f"{title}: przeciągnij od środka w stronę koloru. Podwójny klik – bez koloru.")
+        self._img = None
+
+    def set_value(self, h, s):
+        self.h, self.s = int(h), int(s)
+        self.update()
+
+    def _geo(self):
+        r = 54
+        return 62, 62, r
+
+    def _wheel(self):
+        if self._img is None:
+            cx, cy, r = self._geo()
+            sz = 2 * r + 1
+            yy, xx = np.mgrid[0:sz, 0:sz].astype(np.float32) - r
+            rad = np.sqrt(xx ** 2 + yy ** 2) / r
+            ang = (np.degrees(np.arctan2(-yy, xx)) + 360) % 360
+            hsv = np.dstack([ang, np.clip(rad, 0, 1) * 0.85, np.full_like(ang, 0.78)]).astype(np.float32)
+            rgb = cv2.cvtColor(hsv, cv2.COLOR_HSV2RGB) if cv2 is not None else np.dstack([hsv[..., 2]] * 3)
+            alpha = np.clip((1.0 - rad) * r + 0.5, 0, 1)
+            rgba = np.dstack([rgb, alpha])
+            arr = (rgba * 255).astype(np.uint8)
+            self._arr = np.ascontiguousarray(arr)
+            self._img = QImage(self._arr.data, sz, sz, sz * 4, QImage.Format_RGBA8888)
+        return self._img
+
+    def _set_from(self, pos):
+        cx, cy, r = self._geo()
+        dx, dy = pos.x() - cx, cy - pos.y()
+        d = min(1.0, (dx * dx + dy * dy) ** 0.5 / r)
+        self.h = int(round((np.degrees(np.arctan2(dy, dx)) + 360) % 360))
+        self.s = int(round(d * 100))
+        self.changed.emit(self.h, self.s)
+        self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self._set_from(e.position())
+
+    def mouseMoveEvent(self, e):
+        if e.buttons() & Qt.LeftButton:
+            self._set_from(e.position())
+
+    def mouseDoubleClickEvent(self, e):
+        self.h, self.s = 0, 0
+        self.changed.emit(0, 0)
+        self.update()
+
+    def paintEvent(self, e):
+        pt = QPainter(self)
+        pt.setRenderHint(QPainter.Antialiasing)
+        cx, cy, r = self._geo()
+        pt.drawImage(cx - r, cy - r, self._wheel())
+        pt.setPen(QColor(255, 255, 255, 60))
+        pt.drawLine(cx - 4, cy, cx + 4, cy)
+        pt.drawLine(cx, cy - 4, cx, cy + 4)
+        ang = np.radians(self.h)
+        px, py = cx + np.cos(ang) * r * self.s / 100, cy - np.sin(ang) * r * self.s / 100
+        pt.setPen(QColor("#ffffff"))
+        pt.setBrush(QColor(0, 0, 0, 90))
+        pt.drawEllipse(int(px - 6), int(py - 6), 12, 12)
+        pt.setPen(QColor("#cfd5dc"))
+        txt = f"{self.title}" + (f"  {self.s}" if self.s else "")
+        pt.drawText(0, 2 * r + 12, 124, 16, Qt.AlignCenter, txt)
 
 
 class ResetSlider(QSlider):
@@ -3855,6 +4205,33 @@ class EditorDialog(QDialog):
                 pl.addLayout(row)
                 self.sliders[key] = (sl, val, scale)
                 sl.valueChanged.connect(lambda v, k=key: self.slider_changed(k, v))
+        # --- krzywa tonalna
+        lab = QLabel("<b>Krzywa tonalna</b>")
+        lab.setStyleSheet("padding-top:8px;")
+        pl.addWidget(lab)
+        cr = QHBoxLayout()
+        self.curve_btns = {}
+        for k, title in (("curve_rgb", "Jasność"), ("curve_r", "R"), ("curve_g", "G"), ("curve_b", "B")):
+            b = QPushButton(title)
+            b.setCheckable(True)
+            b.setStyleSheet(f"QPushButton:checked{{border:1px solid {CurveWidget.COLORS[k]};}}")
+            b.clicked.connect(lambda _=False, k=k: self.pick_curve(k))
+            cr.addWidget(b)
+            self.curve_btns[k] = b
+        self.b_curve_reset = QPushButton("Prosta")
+        self.b_curve_reset.setToolTip("Wyzeruj tę krzywą")
+        self.b_curve_reset.clicked.connect(self.reset_curve)
+        cr.addStretch(1)
+        cr.addWidget(self.b_curve_reset)
+        pl.addLayout(cr)
+        self.curve = CurveWidget()
+        self.curve.changed.connect(self.curve_changed)
+        pl.addWidget(self.curve)
+        hint = QLabel("Klik – dodaj punkt, przeciągnij – zmień. Prawy klik na punkcie – usuń. "
+                      "Typowe „S” = więcej kontrastu.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a95a1;font-size:11px;")
+        pl.addWidget(hint)
         # --- osobne kolory
         lab = QLabel("<b>Osobne kolory</b>")
         lab.setStyleSheet("padding-top:8px;")
@@ -3892,6 +4269,36 @@ class EditorDialog(QDialog):
             pl.addLayout(row)
             self.hsl_sl[x] = (sl, val)
             sl.valueChanged.connect(lambda v, x=x: self.hsl_changed(x, v))
+        # --- color grading
+        lab = QLabel("<b>Color grading (klimat zdjęcia)</b>")
+        lab.setStyleSheet("padding-top:8px;")
+        pl.addWidget(lab)
+        wr = QHBoxLayout()
+        self.wheels = {}
+        for pre, title in (("sh", "Cienie"), ("mid", "Półtony"), ("hi", "Światła")):
+            wh = ColorWheel(title)
+            wh.changed.connect(lambda h, s_, pre=pre: self.wheel_changed(pre, h, s_))
+            wr.addWidget(wh)
+            self.wheels[pre] = wh
+        pl.addLayout(wr)
+        row = QHBoxLayout()
+        tl = QLabel("Balans")
+        tl.setMinimumWidth(120)
+        tl.setToolTip("W prawo – zabarwienie świateł obejmuje więcej zdjęcia, w lewo – cieni.")
+        self.cg_bal = ResetSlider(Qt.Horizontal)
+        self.cg_bal.setRange(-100, 100)
+        self.cg_bal_val = QLabel("0")
+        self.cg_bal_val.setFixedWidth(42)
+        self.cg_bal_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.cg_bal.valueChanged.connect(self.cg_bal_changed)
+        row.addWidget(tl)
+        row.addWidget(self.cg_bal, 1)
+        row.addWidget(self.cg_bal_val)
+        pl.addLayout(row)
+        hint = QLabel("Np. ciepłe światła + chłodne cienie = „filmowy” wygląd. Podwójny klik na kole – bez koloru.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8a95a1;font-size:11px;")
+        pl.addWidget(hint)
         # --- zamazywanie
         lab = QLabel("<b>Zamazywanie (twarze, tablice…)</b>")
         lab.setStyleSheet("padding-top:8px;")
@@ -4081,6 +4488,15 @@ class EditorDialog(QDialog):
         self.b_redo.setEnabled(bool(self.redo))
         self.b_paste.setEnabled(bool(self.win.copied_edits))
         self.sync_hsl()
+        self.curve.set_curves(P)
+        self.pick_curve(self.curve.key)
+        self.mark_curves()
+        for pre, wh in self.wheels.items():
+            wh.set_value(P[f"cg_{pre}_h"], P[f"cg_{pre}_s"])
+        self.cg_bal.blockSignals(True)
+        self.cg_bal.setValue(int(P["cg_bal"]))
+        self.cg_bal.blockSignals(False)
+        self.cg_bal_val.setText(f"{int(P['cg_bal']):+d}" if P["cg_bal"] else "0")
         n = len(P.get("areas") or [])
         self.areas_lab.setText((f"Zamazanych obszarów: {n}. " if n else "") +
                                "Włącz „Zaznacz obszar” i przeciągnij myszą po zdjęciu. "
@@ -4144,6 +4560,37 @@ class EditorDialog(QDialog):
             sl.setValue(v)
             sl.blockSignals(False)
             val.setText(f"{v:+d}" if v else "0")
+
+    def pick_curve(self, k):
+        self.curve.key = k
+        for kk, b in self.curve_btns.items():
+            b.setChecked(kk == k)
+        self.curve.update()
+
+    def curve_changed(self, k, pts):
+        self.params[k] = pts
+        self.mark_curves()
+        self.changed()
+
+    def reset_curve(self):
+        self.curve.curves[self.curve.key] = None
+        self.curve_changed(self.curve.key, None)
+        self.curve.update()
+
+    def mark_curves(self):
+        names = {"curve_rgb": "Jasność", "curve_r": "R", "curve_g": "G", "curve_b": "B"}
+        for k, b in self.curve_btns.items():
+            b.setText(names[k] + (" •" if self.params.get(k) else ""))
+
+    def wheel_changed(self, pre, h, s_):
+        self.params[f"cg_{pre}_h"] = int(h)
+        self.params[f"cg_{pre}_s"] = int(s_)
+        self.changed()
+
+    def cg_bal_changed(self, v):
+        self.params["cg_bal"] = int(v)
+        self.cg_bal_val.setText(f"{v:+d}" if v else "0")
+        self.changed()
 
     def hsl_changed(self, x, v):
         self.params[f"hsl_{self.hsl_cur}_{x}"] = int(v)
