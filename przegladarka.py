@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.11"
+VERSION = "4.12"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -3039,12 +3039,29 @@ def edited_image(p_photo, params, max_side):
 
 # ---------------------------------------------------------------- wykres jasności (histogram)
 class Histogram(QWidget):
-    """Gładki histogram: 256 punktów, wygładzone krzywe RGB + jasność."""
+    """Gładki histogram: 256 punktów, wygładzone krzywe RGB + jasność.
+    W rogach (jak w Lightroomie) wskaźniki przepaleń: lewy – czysta czerń, prawy – prześwietlenia."""
+    clip_clicked = Signal()
 
-    def __init__(self, height=96):
+    def __init__(self, height=96, clip_marks=False):
         super().__init__()
         self.setFixedHeight(height)
         self.hist = None
+        self.clip_marks = clip_marks
+        self.clip_on = False
+        self.lo = self.hi = 0.0
+        if clip_marks:
+            self.setCursor(Qt.PointingHandCursor)
+            self.setToolTip("Trójkąty w rogach: lewy – za ciemne (czysta czerń), prawy – prześwietlone.\n"
+                            "Świecą, gdy problem jest na zdjęciu. Kliknij, aby pokazać te miejsca (klawisz J).")
+
+    def set_clip_view(self, on):
+        self.clip_on = on
+        self.update()
+
+    def mousePressEvent(self, e):
+        if self.clip_marks and e.button() == Qt.LeftButton:
+            self.clip_clicked.emit()
 
     def set_image(self, a):
         if a is None:
@@ -3052,7 +3069,10 @@ class Histogram(QWidget):
             self.update()
             return
         step = max(1, int(np.sqrt(a.shape[0] * a.shape[1] / 250000)))
-        s = np.clip(a[::step, ::step].reshape(-1, 3), 0, 1)
+        raw = a[::step, ::step].reshape(-1, 3)
+        self.hi = float(np.mean(raw.max(axis=1) >= 0.998))
+        self.lo = float(np.mean(raw.max(axis=1) <= 0.002))
+        s = np.clip(raw, 0, 1)
         lum = 0.2126 * s[:, 0] + 0.7152 * s[:, 1] + 0.0722 * s[:, 2]
         hs = []
         k = np.array([1, 4, 6, 4, 1], np.float32)
@@ -3101,6 +3121,19 @@ class Histogram(QWidget):
             pen.setWidthF(1.1)
             pt.setPen(pen)
             pt.drawPath(self._path(self.hist[c], w, H))
+        if self.clip_marks:
+            self._clip_mark(pt, 4, self.lo, QColor(90, 150, 255), left=True)
+            self._clip_mark(pt, w - 4, self.hi, QColor(255, 80, 80), left=False)
+
+    def _clip_mark(self, pt, x, frac, col, left):
+        from PySide6.QtGui import QPolygonF
+        from PySide6.QtCore import QPointF
+        lit = frac > 0.0005  # ponad 0,05% zdjęcia
+        d = 11
+        poly = QPolygonF([QPointF(x, 3), QPointF(x + (d if left else -d), 3), QPointF(x, 3 + d)])
+        pt.setPen(QColor(255, 255, 255, 230) if self.clip_on else QColor(255, 255, 255, 60))
+        pt.setBrush(col if lit else QColor(70, 76, 84))
+        pt.drawPolygon(poly)
 
 
 class ResetSlider(QSlider):
@@ -3424,14 +3457,16 @@ class EditorDialog(QDialog):
         self.b_redo = QPushButton("↷ Ponów")
         self.b_reset = QPushButton("Resetuj wszystko")
         self.b_auto = QPushButton("✨ Auto")
-        self.c_clip = QCheckBox("Przepalenia (J)")
-        self.c_clip.setToolTip("Czerwony = prześwietlone, niebieski = całkiem czarne")
-        for b in (self.b_auto, self.b_before, self.b_undo, self.b_redo, self.b_reset, self.c_clip):
+        self.c_clip = QCheckBox("Przepalenia (J)")  # sterowane z histogramu (trójkąty w rogach) i klawiszem J
+        self.c_clip.hide()
+        for b in (self.b_auto, self.b_undo, self.b_redo, self.b_reset):  # zmiany w zdjęciu
             top.addWidget(b)
         top.addStretch(1)
         self.status = QLabel()
         self.status.setStyleSheet("color:#8a95a1;")
         top.addWidget(self.status)
+        top.addSpacing(12)
+        top.addWidget(self.b_before)  # tylko oglądanie
         left.addLayout(top)
         self.view = PreviewLabel(self)
         self.view.setMinimumSize(600, 400)
@@ -3450,7 +3485,8 @@ class EditorDialog(QDialog):
         panel = QWidget()
         pl = QVBoxLayout(panel)
         pl.setContentsMargins(6, 0, 6, 0)
-        self.histo = Histogram()
+        self.histo = Histogram(clip_marks=True)
+        self.histo.clip_clicked.connect(lambda: self.c_clip.toggle())
         pl.addWidget(self.histo)
         quick = QHBoxLayout()
         b_l = QPushButton("⟲ 90°")
@@ -3636,7 +3672,7 @@ class EditorDialog(QDialog):
         self.settle.timeout.connect(self.commit)
         self.rendered.connect(self.on_rendered)
         self.base_ready.connect(self.on_base)
-        self.c_clip.toggled.connect(lambda _: self.render(fast=False))
+        self.c_clip.toggled.connect(lambda on: (self.histo.set_clip_view(on), self.render(fast=False)))
         self.b_crop.toggled.connect(self.toggle_crop)
         self.crop_ratio_box.activated.connect(self.crop_ratio_changed)
         self.b_crop_rot.clicked.connect(self.crop_swap)
@@ -5439,7 +5475,7 @@ class MainWindow(QMainWindow):
             "• Ulubione (♥): klawisz F w podglądzie.\n"
             "• Porównanie: zaznacz 2–4 zdjęcia i naciśnij C (albo prawy klik → Porównaj).\n"
             "• Odrzucone (X) przeniesiesz do folderu „_Do usunięcia” w menu Więcej ▾ – program niczego nie kasuje.\n"
-            "• W edytorze: osobne kolory, filtr połówkowy, zamazywanie (też automatyczne twarze), J – przepalenia.\n"
+            "• W edytorze: osobne kolory, filtr połówkowy, zamazywanie (też automatyczne twarze), J (albo klik w histogram) – przepalenia.\n"
             "• W edytorze ✂ Kadruj (klawisz C): ramka z uchwytami, proporcje albo dokładne wymiary w px.\n"
             "  Kadr jest zapamiętany i widoczny w podglądzie, na miniaturze i przy eksporcie.\n"
             "• „ℹ Informacje” (w podglądzie klawisz I) – aparat, obiektyw, ISO, przysłona, czas, film: długość itd.\n"
