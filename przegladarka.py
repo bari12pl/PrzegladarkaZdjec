@@ -40,7 +40,7 @@ except Exception:
     HAVE_MM = False
 
 APP_NAME = "Przeglądarka zdjęć"
-VERSION = "4.14"
+VERSION = "4.15"
 CFG_DIR = Path(os.environ.get("APPDATA", str(Path.home()))) / "PrzegladarkaZdjec"
 THUMB_DIR = Path(os.environ.get("LOCALAPPDATA", str(CFG_DIR))) / "PrzegladarkaZdjec" / "miniatury"
 CFG_FILE = CFG_DIR / "ustawienia.json"
@@ -1035,7 +1035,7 @@ class Viewer(QDialog):
         def work():
             try:
                 if params:
-                    a = raw_base(p.path, half=False) if (p.kind == "raw" and rawpy is not None) \
+                    a = raw_base(p.path, half=False, params=params) if (p.kind == "raw" and rawpy is not None) \
                         else pil_to_float(open_full(p))
                     im = float_to_pil(apply_edits(a, params))
                 else:
@@ -1358,9 +1358,7 @@ def open_full(p):
     if p.kind == "raw":
         if rawpy is None:
             raise IOError("brak obsługi RAW")
-        with rawpy.imread(p.path) as r:
-            rgb = r.postprocess(use_camera_wb=True, output_bps=8)
-        return Image.fromarray(rgb)
+        return float_to_pil(raw_base(p.path, half=False))
     im = Image.open(p.path)
     icc = im.info.get("icc_profile")
     im = ImageOps.exif_transpose(im)
@@ -2603,7 +2601,7 @@ class ExportDialog(QDialog):
         params = self.win.st.edits.get(p.path)
         alpha = None
         if p.kind == "raw" and rawpy is not None:
-            a = raw_base(p.path, half=False)
+            a = raw_base(p.path, half=False, params=params)
         else:
             im0 = open_full(p)
             if im0.mode == "RGBA" and not params:
@@ -2939,7 +2937,7 @@ EDIT_DEFAULTS = {"exposure": 0.0, "contrast": 0, "highlights": 0, "shadows": 0, 
                  "areas": [], "crop": None,
                  "curve_rgb": None, "curve_r": None, "curve_g": None, "curve_b": None,
                  "cg_sh_h": 0, "cg_sh_s": 0, "cg_mid_h": 0, "cg_mid_s": 0, "cg_hi_h": 0, "cg_hi_s": 0,
-                 "cg_bal": 0}
+                 "cg_bal": 0, "raw_profile": "auto"}
 HSL_COLORS = [("red", "Czerwony", 0, "#e5484d"), ("orange", "Pomarańczowy", 30, "#f08c2e"),
               ("yellow", "Żółty", 58, "#e9c62f"), ("green", "Zielony", 115, "#3fae5a"),
               ("aqua", "Turkusowy", 180, "#2fb5b5"), ("blue", "Niebieski", 222, "#3b78e7"),
@@ -3005,10 +3003,54 @@ def _enc709(x):
     return (np.sign(x) * y).astype(np.float32)
 
 
-def raw_base(path, half=True):
+# Krzywa „jak w aparacie” – dopasowana do JPG-ów z Fujifilma X-S20 (światło liniowe -> obraz)
+CAM_CURVE = [[0, 0], [0.005, 0.035], [0.01, 0.065], [0.02, 0.135], [0.04, 0.265], [0.06, 0.36], [0.08, 0.45],
+             [0.1, 0.505], [0.15, 0.62], [0.2, 0.71], [0.3, 0.82], [0.4, 0.89], [0.6, 0.96], [0.8, 0.99], [1.0, 1.0]]
+# Łagodniejsze ramię krzywej – do odzyskiwania świateł (więcej miejsca na detale w niebie, także ponad bielą)
+SOFT_SHOULDER = [[0, 0], [0.005, 0.035], [0.01, 0.065], [0.02, 0.135], [0.04, 0.265], [0.06, 0.36],
+                 [0.08, 0.445], [0.1, 0.495], [0.15, 0.595], [0.2, 0.67], [0.3, 0.75], [0.4, 0.80], [0.6, 0.865],
+                 [0.8, 0.905], [1.0, 0.93], [1.5, 0.965], [2.0, 0.985], [3.0, 1.0]]
+RAW_PROFILES = [("Automatycznie (Fujifilm – jak w aparacie)", "auto"), ("Jak w aparacie", "camera"),
+                ("Neutralny (surowy)", "neutral")]
+_INV_CACHE = {}
+
+
+def eval_curve(x, pts):
+    """Krzywa przez punkty na dowolnym zakresie x (nie tylko 0..1), przedłużona liniowo na końcach."""
+    xmax = float(pts[-1][0])
+    return apply_curve(np.asarray(x, np.float32) / xmax, [[px / xmax, py] for px, py in pts])
+
+
+def inv_curve(y, pts):
+    """Odwrotność krzywej (obraz -> światło liniowe), także poza zakresem."""
+    key = tuple(tuple(p) for p in pts)
+    if key not in _INV_CACHE:
+        xs = np.concatenate([np.linspace(-0.5, 0, 64, endpoint=False), np.geomspace(1e-5, 8, 4000)]).astype(np.float32)
+        ys = eval_curve(xs, pts)
+        ys = np.maximum.accumulate(ys + np.arange(len(ys), dtype=np.float32) * 1e-9)
+        _INV_CACHE[key] = (xs, ys)
+    xs, ys = _INV_CACHE[key]
+    return np.interp(y, ys, xs).astype(np.float32)
+
+
+def raw_profile_for(path, params=None):
+    prof = (params or {}).get("raw_profile", "auto")
+    if prof == "auto":
+        return "camera" if path.lower().endswith(".raf") else "neutral"
+    return prof
+
+
+def _enc709(x):
+    """Krzywa BT.709 (jak przy zwykłym wywołaniu RAW), rozszerzona poza 0..1 – nic nie jest obcinane."""
+    ax = np.abs(x)
+    y = np.where(ax < 0.018, 4.5 * ax, 1.099 * np.power(ax, 0.45) - 0.099)
+    return (np.sign(x) * y).astype(np.float32)
+
+
+def raw_base(path, half=True, params=None):
     """RAW w pełnej precyzji: liniowo, w szerokiej gamie (ProPhoto), bez obcinania świateł.
-    Jasność dobrana jak w zwykłym wywołaniu (1% najjaśniejszych pikseli = biel), ale to, co jaśniejsze,
-    zostaje zapisane powyżej 1.0 – suwaki „Światła” i „Biele” mogą to odzyskać.
+    Profil „Jak w aparacie”: jasność i kontrast jak w JPG z aparatu (stała krzywa, bez automatycznego
+    rozjaśniania – noc zostaje nocą). Profil „Neutralny”: automatyczne rozjaśnienie (najwyżej 3 EV).
     Wynik: sRGB z rozszerzonym zakresem (wartości < 0 = kolory spoza sRGB, > 1 = światła)."""
     with rawpy.imread(path) as r:
         lin = r.postprocess(half_size=half, use_camera_wb=True, output_bps=16, gamma=(1, 1),
@@ -3016,11 +3058,21 @@ def raw_base(path, half=True):
     lin = lin.astype(np.float32) * np.float32(1 / 65535.0)
     M = (np.linalg.inv(_to_d50("srgb")) @ _to_d50("prophoto")).astype(np.float32)
     lin = lin @ M.T
+    if raw_profile_for(path, params) == "camera":
+        return np.dstack([apply_curve(lin[..., c], CAM_CURVE) for c in range(3)]).astype(np.float32)
     smp = np.clip(lin[::4, ::4].reshape(-1, 3), 0, None)
     white = min(1.0, max(float(np.percentile(smp[:, c], 99.0)) for c in range(3)))  # jak w zwykłym wywołaniu
-    if white > 1e-6:
-        lin *= np.float32(1.0 / white)
+    lin *= np.float32(min(8.0, 1.0 / max(white, 1e-6)))  # najwyżej +3 EV – ciemne zdjęcia nocne zostają ciemne
     return _enc709(lin)
+
+
+def float_thumb(a, side):
+    """Zmniejszenie obrazu float bez obcinania świateł ponad bielą (do podglądu w edytorze)."""
+    h, w = a.shape[:2]
+    f = side / max(h, w)
+    if f >= 1 or cv2 is None:
+        return a
+    return cv2.resize(a, (max(1, int(w * f)), max(1, int(h * f))), interpolation=cv2.INTER_AREA)
 
 
 _LUT_CACHE = {}
@@ -3269,10 +3321,11 @@ def apply_edits(a, p, full_res_side=None, clip=True):
     if P["highlights"] > 0:
         L1 = L1 + P["highlights"] / 100.0 * 0.6 * _smooth(0.45, 1.0, L1) * np.clip(L1, 0, 1.2) * np.clip(1.25 - L1, 0, 1)
     elif P["highlights"] < 0:
-        # odzyskiwanie świateł: miękkie „ściśnięcie” wszystkiego powyżej 0.6 – także tego, co było ponad bielą
+        # odzyskiwanie świateł: jasne partie dostają łagodniejsze „ramię” krzywej – ciemnieją, a detal
+        # (także to, co było ponad bielą) się rozciąga; cienie i półtony zostają bez zmian
         hl = -P["highlights"] / 100.0
-        over = np.clip(L1 - 0.6, 0, None)
-        L1 = L1 - over + over / (1 + hl * 2.2 * over)
+        soft = eval_curve(inv_curve(L1, CAM_CURVE), SOFT_SHOULDER)
+        L1 = L1 + hl * (soft - L1) * _smooth(0.3, 0.6, L1)
     if P["whites"] or P["blacks"]:
         b0 = -P["blacks"] / 100.0 * 0.08
         w0 = 1 - P["whites"] / 100.0 * 0.10
@@ -3444,11 +3497,9 @@ def auto_params(a):
 def edited_image(p_photo, params, max_side):
     """Obraz zdjęcia po edycji (do podglądu / miniatury)."""
     if p_photo.kind == "raw" and rawpy is not None and is_edited(params):
-        a = raw_base(p_photo.path, half=True)
+        a = raw_base(p_photo.path, half=True, params=params)
         full = max(a.shape[:2]) * 2
-        im = float_to_pil(a)
-        im.thumbnail((max_side, max_side))
-        a = pil_to_float(im)
+        a = float_thumb(a, max_side)
     else:
         im = open_any(p_photo.path, p_photo.kind, max_side)
         try:
@@ -4159,6 +4210,17 @@ class EditorDialog(QDialog):
         kr2.addWidget(QLabel("px"))
         kr2.addStretch(1)
         pl.addLayout(kr2)
+        rr = QHBoxLayout()
+        self.raw_lab = QLabel("Profil RAW:")
+        rr.addWidget(self.raw_lab)
+        self.raw_box = QComboBox()
+        self.raw_box.addItems([n for n, _ in RAW_PROFILES])
+        self.raw_box.setToolTip("Jak w aparacie – jasność i kontrast jak w JPG z Fujifilma (noc zostaje nocą).\n"
+                                "Neutralny – surowy obraz z automatycznym rozjaśnieniem, jak dawniej.\n"
+                                "Automatycznie – „Jak w aparacie” dla Fujifilma, neutralny dla innych aparatów.")
+        self.raw_box.activated.connect(self.raw_profile_changed)
+        rr.addWidget(self.raw_box, 1)
+        pl.addLayout(rr)
         st = QHBoxLayout()
         self.style_box = QComboBox()
         self.style_box.setMinimumWidth(170)
@@ -4423,21 +4485,26 @@ class EditorDialog(QDialog):
         self.b_prev.setEnabled(self.idx > 0)
         self.b_next.setEnabled(self.idx < len(self.photos) - 1)
         self.b_all.setVisible(len(self.photos) > 1)
+        self.raw_box.setVisible(p.kind == "raw")
+        self.raw_lab.setVisible(p.kind == "raw")
+        self.load_base()
+
+    def load_base(self):
+        p = self.cur()
         self.base = None
         self.view.setText("Wczytywanie…")
         self.status.setText("RAW – wywoływanie…" if p.kind == "raw" else "")
         idx = self.idx
         scr = self.screen().size() if self.screen() else QSize(1920, 1080)
         side = int(min(1300, max(scr.width(), scr.height()) * 0.7))
+        params = dict(self.params)
 
         def work():
             try:
                 if p.kind == "raw" and rawpy is not None:
-                    a = raw_base(p.path, half=True)
+                    a = raw_base(p.path, half=True, params=params)
                     full = max(a.shape[:2]) * 2
-                    im = float_to_pil(a)
-                    im.thumbnail((side, side))
-                    a = pil_to_float(im)
+                    a = float_thumb(a, side)
                 else:
                     im = open_any(p.path, p.kind, side)
                     with Image.open(p.path) as src:
@@ -4488,6 +4555,7 @@ class EditorDialog(QDialog):
         self.b_redo.setEnabled(bool(self.redo))
         self.b_paste.setEnabled(bool(self.win.copied_edits))
         self.sync_hsl()
+        self.raw_box.setCurrentIndex([v for _, v in RAW_PROFILES].index(P.get("raw_profile", "auto")))
         self.curve.set_curves(P)
         self.pick_curve(self.curve.key)
         self.mark_curves()
@@ -4560,6 +4628,12 @@ class EditorDialog(QDialog):
             sl.setValue(v)
             sl.blockSignals(False)
             val.setText(f"{v:+d}" if v else "0")
+
+    def raw_profile_changed(self, i):
+        self.params["raw_profile"] = RAW_PROFILES[i][1]
+        self.clean()
+        self.commit()
+        self.load_base()
 
     def pick_curve(self, k):
         self.curve.key = k
